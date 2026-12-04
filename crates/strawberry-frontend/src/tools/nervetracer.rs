@@ -1,7 +1,7 @@
 use crate::gui::actions::actions;
 use crate::gui::{Button, ButtonVariant};
 use crate::gui::{theme, tool_panel};
-use strawberry_types::{CommandSender, ToolId};
+use strawberry_types::{CommandSender, ToolId, describe_channel};
 // Implements UI for nerve tracer tool
 
 use std::path::PathBuf;
@@ -242,7 +242,7 @@ impl NerveTracerView {
                 Button::new(("trace-channel", i))
                     .compact()
                     .selected(i == state.selected_channel)
-                    .label(format!("{}", i.saturating_add(1)))
+                    .label(describe_channel(i))
                     .on_click(cx.listener(move |this, _, _, _| this.select_channel(i)))
             }),
         ))

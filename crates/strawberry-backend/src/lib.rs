@@ -23,7 +23,7 @@ use strawberry_types::{
     ToolInput, describe_lost_channels, overlay,
 };
 
-use stage::CacheLookup;
+use stage::{CacheLookup, PassProgress};
 use tools::{ToolManager, manager::ToolInstance};
 use utils::file_io::ImageArchiveWriter;
 
@@ -128,23 +128,25 @@ impl Pipeline {
         start_index: usize,
     ) -> anyhow::Result<(usize, ImageCollection)> {
         let policy = self.tool_manager.channel_loss;
+        let labels = self.tool_manager.get_tool_labels();
         let mut images = self.input_images.clone();
-        for (index, tool) in self
+        for (index, (tool, label)) in self
             .tool_manager
             .tools
             .values_mut()
+            .zip(&labels)
             .take(start_index)
             .enumerate()
         {
             let Some(input) = tool
                 .prepare_stage_input(&images, policy)
-                .with_context(|| tool.get_stage_label(index))?
+                .with_context(|| label.clone())?
             else {
                 continue;
             };
             match tool
                 .look_up_cached_stage(input, &images)
-                .with_context(|| tool.get_stage_label(index))?
+                .with_context(|| label.clone())?
             {
                 CacheLookup::Hit(output) => images = output,
                 CacheLookup::Miss { .. } => return Ok((index, images)),
@@ -181,20 +183,25 @@ impl Pipeline {
             .skip(earliest_processing_index)
             .filter(|tool| tool.is_active_stage())
             .count();
+        let mut progress = PassProgress::new(self.output_sender.clone(), total_stages);
         let policy = self.tool_manager.channel_loss;
+        let labels = self.tool_manager.get_tool_labels();
         let mut next_stage = 0_usize;
-        for (offset, tool) in self
+        for (tool, label) in self
             .tool_manager
             .tools
             .values_mut()
+            .zip(&labels)
             .skip(earliest_processing_index)
-            .enumerate()
         {
-            let index = earliest_processing_index.saturating_add(offset);
+            let counted = tool.is_active_stage();
             let Some(input) = tool
                 .prepare_stage_input(&images, policy)
-                .with_context(|| tool.get_stage_label(index))?
+                .with_context(|| label.clone())?
             else {
+                if counted {
+                    progress.uncount_bypassed_stage();
+                }
                 continue;
             };
             let stage = next_stage;
@@ -202,7 +209,7 @@ impl Pipeline {
 
             let (merge_target, work) = match tool
                 .look_up_cached_stage(input, &images)
-                .with_context(|| tool.get_stage_label(index))?
+                .with_context(|| label.clone())?
             {
                 CacheLookup::Hit(output) => {
                     images = output;
@@ -212,28 +219,11 @@ impl Pipeline {
                 CacheLookup::Miss { merge_target, work } => (merge_target, work),
             };
 
-            let name = format!("{:?}", tool.iam());
-            let output_sender = self.output_sender.clone();
-            let publish_progress = move |planes| {
-                let _ = output_sender.send(FrontendMessage::PipelineProgress(PipelineProgress {
-                    stage,
-                    total: total_stages,
-                    name: name.clone(),
-                    planes,
-                }));
-            };
-            publish_progress(None);
-            let output = tool
-                .process_missed_stage(
-                    work,
-                    merge_target,
-                    Box::new(move |planes| publish_progress(Some(planes))),
-                )
+            let report = progress.start_stage(stage, label);
+            images = tool
+                .process_missed_stage(work, merge_target, report, &self.gpu)
                 .await
-                .with_context(|| tool.get_stage_label(index))?;
-            self.gpu
-                .ensure_device_availability("Complete pipeline stage")?;
-            images = output;
+                .with_context(|| label.clone())?;
         }
 
         self.ensure_no_stage_gpu_errors("Publish pipeline output")?;
@@ -702,7 +692,7 @@ impl Pipeline {
             .tools
             .values()
             .find(|tool| tool.is_enabled() && tool.has_pending_overlay())
-            .map(|tool| format!("{:?}", tool.iam()));
+            .map(|tool| tool.iam().get_label().to_owned());
         match pending {
             Some(name) if !self.overlay_activity_shown => {
                 self.overlay_activity_shown = true;
@@ -726,18 +716,20 @@ impl Pipeline {
             .send(FrontendMessage::ReturnOverlays(self.collect_overlays()));
     }
     /// Warn once about every selected channel that left its tool's input since the last
-    /// warning, naming the tool when only one lost channels.
+    /// warning, naming the tool as the sidebar does when only one lost channels.
     fn publish_lost_channels_warning(&mut self) {
+        let labels = self.tool_manager.get_tool_labels();
         let losses: Vec<_> = self
             .tool_manager
             .tools
             .values_mut()
-            .map(|tool| (tool.iam(), tool.take_newly_lost_channels()))
+            .zip(labels)
+            .map(|(tool, label)| (label, tool.take_newly_lost_channels()))
             .filter(|(_, lost)| !lost.is_empty())
             .collect();
         let text = match losses.as_slice() {
             [] => return,
-            [(kind, lost)] => format!("{kind}: {}", describe_lost_channels(lost)),
+            [(label, lost)] => format!("{label}: {}", describe_lost_channels(lost)),
             _ => format!(
                 "Selected channels are no longer in the input of {} tools",
                 losses.len()

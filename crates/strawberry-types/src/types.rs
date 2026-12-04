@@ -42,6 +42,29 @@ pub enum BackendToolType {
 }
 
 impl BackendToolType {
+    /// Return the name the interface shows for this kind, such as "Gaussian Blur".
+    #[must_use]
+    pub const fn get_label(&self) -> &'static str {
+        match self {
+            Self::AutomaticSegmentation => "Automatic Segmentation",
+            Self::Compositor => "Compositor",
+            Self::Counter => "Counter",
+            Self::Contrast => "Contrast",
+            Self::DifferenceOfGaussians => "Difference of Gaussians",
+            Self::GaussianBlur => "Gaussian Blur",
+            Self::Grayscale => "Grayscale",
+            Self::LocalMaxima => "Local Maxima",
+            Self::Morphology => "Morphology",
+            Self::ObjectSizeFilter => "Object Size Filter",
+            Self::RollingBall => "Rolling Ball",
+            Self::Sobel => "Sobel",
+            Self::Threshold => "Threshold",
+            Self::Watershed => "Watershed",
+            Self::Decomposer => "Decomposer",
+            Self::NerveTracer => "Nerve Tracer",
+        }
+    }
+
     /// Return whether this kind takes a channel selection and, if it does, how it caches.
     ///
     /// The Compositor, Decomposer, Nerve Tracer and Automatic Segmentation index channels
@@ -76,6 +99,30 @@ impl fmt::Display for BackendToolType {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{self:?}")
     }
+}
+
+/// Return the names the interface shows for a stack of tools in order: each kind's label,
+/// numbered when the kind appears more than once, such as "Gaussian Blur 2".
+#[must_use]
+pub fn get_tool_instance_labels(kinds: &[BackendToolType]) -> Vec<String> {
+    let mut totals: HashMap<&BackendToolType, usize> = HashMap::new();
+    for kind in kinds {
+        let total = totals.entry(kind).or_default();
+        *total = total.saturating_add(1);
+    }
+    let mut ordinals: HashMap<&BackendToolType, usize> = HashMap::new();
+    kinds
+        .iter()
+        .map(|kind| {
+            let ordinal = ordinals.entry(kind).or_default();
+            *ordinal = ordinal.saturating_add(1);
+            if totals.get(kind).is_some_and(|&total| total > 1) {
+                format!("{} {ordinal}", kind.get_label())
+            } else {
+                kind.get_label().to_owned()
+            }
+        })
+        .collect()
 }
 
 /// Stable identity within a pipeline session. Runtime IDs are never persisted.

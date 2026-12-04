@@ -1,12 +1,67 @@
-use std::iter;
-
 use anyhow::Result;
+use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
-    CacheSlot, ChannelCaching, ChannelHandling, ChannelSet, ImageCollection, ReportPlaneProgress,
-    ToolChannels,
+    CacheSlot, ChannelCaching, ChannelSet, FrontendMessage, ImageCollection, PipelineProgress,
+    ReportPlaneProgress, ToolChannels,
 };
+use tokio::sync::broadcast;
 
-use crate::tools::manager::{ChannelLossPolicy, ToolInstance};
+use crate::tools::manager::{ChannelLossPolicy, InstanceChannels, ToolInstance};
+
+/// Reports the stages of one processing pass. The total is counted before the pass, so it is
+/// corrected when a counted stage turns out to be bypassed, which only its input can reveal.
+pub struct PassProgress {
+    sender: broadcast::Sender<FrontendMessage>,
+    total: usize,
+    last: Option<PipelineProgress>,
+}
+
+impl PassProgress {
+    /// Start reporting a pass expected to run `total` stages.
+    pub const fn new(sender: broadcast::Sender<FrontendMessage>, total: usize) -> Self {
+        Self {
+            sender,
+            total,
+            last: None,
+        }
+    }
+
+    /// Announce that the zero-based `stage` named `name` started processing, and return the
+    /// callback its tool reports plane progress through.
+    pub fn start_stage(&mut self, stage: usize, name: &str) -> ReportPlaneProgress {
+        let progress = PipelineProgress {
+            stage,
+            total: self.total,
+            name: name.to_owned(),
+            planes: None,
+        };
+        let _ = self
+            .sender
+            .send(FrontendMessage::PipelineProgress(progress.clone()));
+        let sender = self.sender.clone();
+        let template = progress.clone();
+        self.last = Some(progress);
+        Box::new(move |planes| {
+            let _ = sender.send(FrontendMessage::PipelineProgress(PipelineProgress {
+                planes: Some(planes),
+                ..template.clone()
+            }));
+        })
+    }
+
+    /// Drop a stage counted in the total that was bypassed, re-sending the latest progress so the
+    /// shown total stays reachable even when no later stage reports.
+    pub fn uncount_bypassed_stage(&mut self) {
+        self.total = self.total.saturating_sub(1);
+        if let Some(last) = &mut self.last {
+            last.total = self.total;
+            last.planes = None;
+            let _ = self
+                .sender
+                .send(FrontendMessage::PipelineProgress(last.clone()));
+        }
+    }
+}
 
 /// The images a tool is given for one stage, with what the pipeline needs to look up the
 /// tool's cache and merge its result back.
@@ -67,11 +122,6 @@ pub enum CacheLookup {
     },
 }
 
-/// Return the set holding one channel, or one lane of a sub-collection.
-fn get_single_channel(channel: usize) -> ChannelSet {
-    iter::once(channel).collect()
-}
-
 impl ToolInstance {
     /// Reconcile the channel selection with this pass's input and return the part of `images`
     /// the tool processes, or `None` when the stage is bypassed. Preparing a stage again for the
@@ -85,11 +135,8 @@ impl ToolInstance {
         policy: ChannelLossPolicy,
     ) -> Result<Option<StageInput>> {
         let is_enabled = self.backend.is_enabled();
-        let input = match (
-            self.backend.iam().get_channel_handling(),
-            &mut self.channels,
-        ) {
-            (ChannelHandling::Selected(caching), Some(channels)) => {
+        let input = match &mut self.channels {
+            InstanceChannels::Selected { channels, caching } => {
                 channels.record_input_channel_count(images.get_shape().c);
                 match policy {
                     ChannelLossPolicy::Deselect => self
@@ -109,10 +156,10 @@ impl ToolInstance {
                 StageInput::Selected {
                     images: images.select_channels(&processed)?,
                     channels: processed,
-                    caching,
+                    caching: *caching,
                 }
             }
-            _ => StageInput::Whole(images.clone()),
+            InstanceChannels::WholeInput => StageInput::Whole(images.clone()),
         };
         if is_enabled && !input.selects_no_channels() {
             return Ok(Some(input));
@@ -134,7 +181,7 @@ impl ToolInstance {
                 ..
             } => {
                 for channel in channels.iter() {
-                    let channel_input = images.select_channels(&get_single_channel(channel))?;
+                    let channel_input = images.select_channels(&ChannelSet::single(channel))?;
                     self.backend
                         .reconcile_bypassed_input(CacheSlot::Channel(channel), &channel_input);
                 }
@@ -190,7 +237,7 @@ impl ToolInstance {
         let mut merge_target = images.clone();
         let mut missing = ChannelSet::default();
         for channel in channels.iter() {
-            let single = get_single_channel(channel);
+            let single = ChannelSet::single(channel);
             let channel_input = images.select_channels(&single)?;
             match self
                 .backend
@@ -215,18 +262,22 @@ impl ToolInstance {
     /// `merge_target` with the result merged in.
     ///
     /// # Errors
-    /// Returns an error if processing fails or changes the number of selected channels.
+    /// Returns an error if processing fails, the GPU device is lost, or processing changes the
+    /// number of selected channels.
     pub async fn process_missed_stage(
         &mut self,
         work: StageInput,
         merge_target: ImageCollection,
         report: ReportPlaneProgress,
+        gpu: &GpuImageProcessor,
     ) -> Result<ImageCollection> {
         self.discard_replaced_cache_entries(&work);
         let mut output = work.get_images().clone();
         let result = self.backend.process(&mut output, report).await;
         self.backend.acknowledge_processed_state();
         result?;
+        // Output computed on a device that was lost may be invalid, so it must not be cached.
+        gpu.ensure_device_availability("Complete pipeline stage")?;
         // Merging first checks the output's shape before any of it is cached.
         let merged = work.merge_output(merge_target, &output)?;
         self.store_stage_output(&work, output)?;
@@ -244,7 +295,7 @@ impl ToolInstance {
             } => {
                 let hits: ChannelSet = self
                     .channels
-                    .as_ref()
+                    .get_tool_channels()
                     .map_or_default(ToolChannels::get_processed_channels)
                     .iter()
                     .filter(|&channel| !channels.contains(channel))
@@ -267,7 +318,7 @@ impl ToolInstance {
                 // Each entry keeps the planes merged into this pass's output, so the next pass
                 // restores the same planes and downstream caches still match them.
                 for (lane, channel) in channels.iter().enumerate() {
-                    let single = get_single_channel(lane);
+                    let single = ChannelSet::single(lane);
                     self.backend.set_cached_output(
                         CacheSlot::Channel(channel),
                         &images.select_channels(&single)?,

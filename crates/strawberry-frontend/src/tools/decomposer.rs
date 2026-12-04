@@ -1,6 +1,5 @@
-use crate::gui::actions::{ToggleChannel, create_channel_shortcuts};
 use crate::gui::theme;
-use strawberry_types::{CommandSender, ToolId};
+use strawberry_types::{CommandSender, ToolId, describe_channel};
 // Implements UI for Decomposer tool
 
 use std::sync::{Arc, RwLock};
@@ -11,7 +10,6 @@ use crate::gui::ToggleButton;
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
 use strawberry_types::{DecomposerMessage, DecomposerState, PipelineObjectMessage, ToolState};
 
-use strawberry_processing::decomposer::GpuDecomposer;
 use strawberry_types::ToolFrontend;
 
 pub struct DecomposerView {
@@ -62,23 +60,6 @@ impl DecomposerView {
         }
     }
 
-    /// Handle the keyboard action toggling a channel by its position in the current state.
-    fn toggle_channel_action(
-        &mut self,
-        action: &ToggleChannel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(&current_value) = state.enabled_channels.get(action.index) {
-            drop(state);
-            self.toggle_channel(current_value, action.index, window, cx);
-        }
-    }
-
     // Individual channel item component
     /// Build the channel item for the decomposer view.
     fn render_channel_item(
@@ -87,7 +68,7 @@ impl DecomposerView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         ToggleButton::new(
-            format!("Channel {}", index.saturating_add(1)),
+            describe_channel(index),
             is_enabled,
             move |this: &mut Self,
                   _event: &MouseDownEvent,
@@ -97,7 +78,6 @@ impl DecomposerView {
             },
         )
         .with_text("On".to_string(), "Off".to_string())
-        .with_keyboard_shortcut(&format!("⌘{}", index.saturating_add(1)))
         .with_no_margin()
         .render(cx)
     }
@@ -175,7 +155,6 @@ impl Render for DecomposerView {
         };
 
         div()
-            .key_context("DecomposerView")
             .track_focus(&self.focus_handle(cx))
             .flex()
             .flex_col()
@@ -196,7 +175,6 @@ impl Render for DecomposerView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_channel_action))
             .child(Self::render_channels_section(&state, cx))
     }
 }
@@ -207,11 +185,6 @@ impl ToolFrontend for DecomposerView {
         if !self.base.connect() {
             return;
         }
-        cx.bind_keys(create_channel_shortcuts(
-            GpuDecomposer::CHANNEL_COUNT,
-            "DecomposerView",
-        ));
-
         self.process_messages(window, cx);
     }
 }

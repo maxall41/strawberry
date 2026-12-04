@@ -9,8 +9,9 @@ use indexmap::IndexMap;
 use std::{mem, path::Path, sync::Arc};
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
-    BackendToolType, ChannelHandling, ChannelSelection, ChannelSet, PendingProcessing,
-    PipelineState, Position, ToolBackend, ToolChannels, ToolId, ToolState, ToolSummary,
+    BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection, ChannelSet,
+    PendingProcessing, PipelineState, Position, ToolBackend, ToolChannels, ToolId, ToolState,
+    ToolSummary, get_tool_instance_labels,
 };
 use tokio::sync::watch;
 
@@ -24,10 +25,51 @@ pub enum ChannelLossPolicy {
     Reject,
 }
 
+/// How a tool instance takes part in channel selection, fixed by its kind.
+pub enum InstanceChannels {
+    /// The tool receives every channel and has no selection.
+    WholeInput,
+    /// The pipeline gives the tool only its selected channels, cached as `caching` says.
+    Selected {
+        channels: ToolChannels,
+        caching: ChannelCaching,
+    },
+}
+
+impl InstanceChannels {
+    /// Start a new instance of `kind`, with every channel selected if it takes a selection.
+    fn for_kind(kind: &BackendToolType) -> Self {
+        match kind.get_channel_handling() {
+            ChannelHandling::WholeInput => Self::WholeInput,
+            ChannelHandling::Selected(caching) => Self::Selected {
+                channels: ToolChannels::default(),
+                caching,
+            },
+        }
+    }
+
+    /// Return the channel selection, or `None` for a kind that takes none.
+    #[must_use]
+    pub const fn get_tool_channels(&self) -> Option<&ToolChannels> {
+        match self {
+            Self::WholeInput => None,
+            Self::Selected { channels, .. } => Some(channels),
+        }
+    }
+
+    /// Return the channel selection for editing, or `None` for a kind that takes none.
+    pub const fn get_tool_channels_mut(&mut self) -> Option<&mut ToolChannels> {
+        match self {
+            Self::WholeInput => None,
+            Self::Selected { channels, .. } => Some(channels),
+        }
+    }
+}
+
 pub struct ToolInstance {
     pub(crate) backend: Box<dyn ToolBackend>,
     tool_state_sender: watch::Sender<ToolState>,
-    pub(crate) channels: Option<ToolChannels>,
+    pub(crate) channels: InstanceChannels,
     pub(crate) newly_lost_channels: ChannelSet,
 }
 impl ToolInstance {
@@ -49,7 +91,7 @@ impl ToolInstance {
     pub fn toggle_channel(&mut self, channel: usize) -> anyhow::Result<()> {
         let channels = self
             .channels
-            .as_mut()
+            .get_tool_channels_mut()
             .with_context(|| format!("{} takes no channel selection", self.backend.iam()))?;
         channels.toggle_channel(channel)?;
         self.backend
@@ -62,7 +104,7 @@ impl ToolInstance {
         self.backend.is_enabled()
             && self
                 .channels
-                .as_ref()
+                .get_tool_channels()
                 .is_none_or(|channels| !channels.get_selection().is_empty())
     }
     /// Replace the channel selection with one read from a pipeline archive, where `None` means
@@ -72,8 +114,10 @@ impl ToolInstance {
     /// Returns an error if channels are saved for a kind that takes no channel selection.
     pub fn load_channel_selection(&mut self, saved: Option<ChannelSet>) -> anyhow::Result<()> {
         match &mut self.channels {
-            Some(channels) => *channels = ToolChannels::new(ChannelSelection::from_saved(saved)),
-            None => ensure!(
+            InstanceChannels::Selected { channels, .. } => {
+                *channels = ToolChannels::new(ChannelSelection::from_saved(saved));
+            }
+            InstanceChannels::WholeInput => ensure!(
                 saved.is_none(),
                 "{} takes no channel selection",
                 self.backend.iam()
@@ -85,24 +129,14 @@ impl ToolInstance {
     #[must_use]
     pub fn get_saved_channels(&self) -> Option<&ChannelSet> {
         self.channels
-            .as_ref()
+            .get_tool_channels()
             .and_then(|channels| channels.get_selection().get_saved_channels())
     }
     /// Forget the input's channel count until the next pass reaches this tool.
     pub const fn reset_input_channel_count(&mut self) {
-        if let Some(channels) = &mut self.channels {
+        if let Some(channels) = self.channels.get_tool_channels_mut() {
             channels.reset_input_channel_count();
         }
-    }
-    /// Return the name stage errors give this tool at the zero-based stack `index`, such as
-    /// `GaussianBlur (tool 2)`.
-    #[must_use]
-    pub fn get_stage_label(&self, index: usize) -> String {
-        format!(
-            "{:?} (tool {})",
-            self.backend.iam(),
-            index.saturating_add(1)
-        )
     }
 }
 impl std::ops::Deref for ToolInstance {
@@ -194,8 +228,7 @@ impl ToolManager {
         Ok(ToolInstance {
             backend,
             tool_state_sender,
-            channels: matches!(kind.get_channel_handling(), ChannelHandling::Selected(_))
-                .then(ToolChannels::default),
+            channels: InstanceChannels::for_kind(kind),
             newly_lost_channels: ChannelSet::default(),
         })
     }
@@ -274,12 +307,19 @@ impl ToolManager {
         tool.toggle_channel(channel)?;
         Ok(tool.is_enabled().then_some(index))
     }
+    /// Return the name the sidebar shows for each tool, in stack order, so messages identify
+    /// repeated kinds the same way it does.
+    #[must_use]
+    pub fn get_tool_labels(&self) -> Vec<String> {
+        let kinds: Vec<_> = self.tools.values().map(|tool| tool.iam()).collect();
+        get_tool_instance_labels(&kinds)
+    }
     /// Clear a tool's warning about selected channels its input no longer has.
     pub fn dismiss_lost_channels(&mut self, id: ToolId) {
         if let Some(channels) = self
             .tools
             .get_mut(&id)
-            .and_then(|tool| tool.channels.as_mut())
+            .and_then(|tool| tool.channels.get_tool_channels_mut())
         {
             channels.dismiss_lost_channels();
         }
@@ -331,7 +371,7 @@ impl ToolManager {
                     id: *id,
                     kind: tool.iam(),
                     is_enabled: tool.is_enabled(),
-                    channels: tool.channels.clone(),
+                    channels: tool.channels.get_tool_channels().cloned(),
                 })
                 .collect(),
         };

@@ -84,12 +84,12 @@ fn register_tool_kind<A: Action>(
     cx: &mut App,
     sidebar: &Entity<ToolSidebar>,
     action: A,
-    label: &'static str,
     kind: BackendToolType,
     factory: Option<PanelFactory>,
 ) -> PalleteCommand {
+    let label = kind.get_label();
     sidebar.update(cx, |sidebar, _| {
-        sidebar.register(ToolRegistration::new(kind.clone(), label, factory));
+        sidebar.register(ToolRegistration::new(kind.clone(), factory));
     });
     let sidebar = sidebar.downgrade();
     cx.on_action(move |_: &A, cx| {
@@ -108,7 +108,6 @@ fn register_tool<T, A>(
     cx: &mut App,
     sidebar: &Entity<ToolSidebar>,
     action: A,
-    label: &'static str,
     kind: BackendToolType,
     view_sender: CommandSender,
     constructor: impl Fn(ToolId, CommandSender, &App) -> T + 'static,
@@ -132,7 +131,7 @@ where
             view: tool.into(),
         }
     });
-    register_tool_kind(cx, sidebar, action, label, kind, Some(factory))
+    register_tool_kind(cx, sidebar, action, kind, Some(factory))
 }
 
 /// Installs every action handler and returns the palette's command list.
@@ -151,7 +150,6 @@ pub fn install(
             cx,
             sidebar,
             CompositorSettings,
-            "Compositor",
             BackendToolType::Compositor,
             tx.clone(),
             CompositorView::new,
@@ -160,7 +158,6 @@ pub fn install(
             cx,
             sidebar,
             ContrastSettings,
-            "Contrast",
             BackendToolType::Contrast,
             tx.clone(),
             ContrastView::new,
@@ -169,7 +166,6 @@ pub fn install(
             cx,
             sidebar,
             CounterSettings,
-            "Counter",
             BackendToolType::Counter,
             tx.clone(),
             move |receiver, sender, cx| {
@@ -180,7 +176,6 @@ pub fn install(
             cx,
             sidebar,
             GaussianBlurSettings,
-            "Gaussian Blur",
             BackendToolType::GaussianBlur,
             tx.clone(),
             GaussianBlurView::new,
@@ -189,7 +184,6 @@ pub fn install(
             cx,
             sidebar,
             DifferenceOfGaussiansSettings,
-            "Difference of Gaussians",
             BackendToolType::DifferenceOfGaussians,
             tx.clone(),
             DifferenceOfGaussiansView::new,
@@ -198,7 +192,6 @@ pub fn install(
             cx,
             sidebar,
             GrayscaleSettings,
-            "Grayscale",
             BackendToolType::Grayscale,
             None,
         ),
@@ -206,7 +199,6 @@ pub fn install(
             cx,
             sidebar,
             ThresholdSettings,
-            "Threshold",
             BackendToolType::Threshold,
             tx.clone(),
             ThresholdView::new,
@@ -215,7 +207,6 @@ pub fn install(
             cx,
             sidebar,
             LocalMaximaSettings,
-            "Local Maxima",
             BackendToolType::LocalMaxima,
             tx.clone(),
             LocalMaximaView::new,
@@ -224,7 +215,6 @@ pub fn install(
             cx,
             sidebar,
             MorphologySettings,
-            "Morphology",
             BackendToolType::Morphology,
             tx.clone(),
             MorphologyView::new,
@@ -233,7 +223,6 @@ pub fn install(
             cx,
             sidebar,
             RollingBallSettings,
-            "Rolling Ball",
             BackendToolType::RollingBall,
             tx.clone(),
             RollingBallView::new,
@@ -242,7 +231,6 @@ pub fn install(
             cx,
             sidebar,
             ObjectSizeFilterSettings,
-            "Object Size Filter",
             BackendToolType::ObjectSizeFilter,
             tx.clone(),
             ObjectSizeFilterView::new,
@@ -251,7 +239,6 @@ pub fn install(
             cx,
             sidebar,
             AutomaticSegmentationSettings,
-            "Automatic Segmentation",
             BackendToolType::AutomaticSegmentation,
             tx.clone(),
             AutomaticSegmentationView::new,
@@ -260,7 +247,6 @@ pub fn install(
             cx,
             sidebar,
             WatershedSettings,
-            "Watershed",
             BackendToolType::Watershed,
             tx.clone(),
             WatershedView::new,
@@ -269,7 +255,6 @@ pub fn install(
             cx,
             sidebar,
             DecomposerSettings,
-            "Decomposer",
             BackendToolType::Decomposer,
             tx.clone(),
             DecomposerView::new,
@@ -278,7 +263,6 @@ pub fn install(
             cx,
             sidebar,
             SobelSettings,
-            "Sobel",
             BackendToolType::Sobel,
             tx.clone(),
             SobelView::new,
@@ -287,7 +271,6 @@ pub fn install(
             cx,
             sidebar,
             NerveTracerSettings,
-            "Nerve Tracer",
             BackendToolType::NerveTracer,
             tx,
             NerveTracerView::new,

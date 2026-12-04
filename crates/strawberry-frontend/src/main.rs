@@ -522,7 +522,7 @@ impl PrimaryViewer {
 
     /// Update busy indicators and progress from a pipeline event.
     fn pipeline_progress(&mut self, progress: &PipelineProgress, cx: &Context<Self>) {
-        let label = humanize_tool_name(&progress.name);
+        let label = progress.name.clone();
         // A single plane's 0/1 count says less than the pulsing bar it would replace.
         let planes = progress.planes.filter(|planes| planes.total > 1);
         if let Some(activity) = &mut self.activity {
@@ -1446,18 +1446,6 @@ fn workspace_icon_button(
         .compact()
         .icon(icon, label)
         .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
-}
-
-/// "`RollingBall`" (a `BackendToolType` debug name) -> "Rolling Ball".
-fn humanize_tool_name(name: &str) -> String {
-    let mut result = String::with_capacity(name.len().saturating_add(4));
-    for (i, c) in name.chars().enumerate() {
-        if c.is_uppercase() && i != 0 {
-            result.push(' ');
-        }
-        result.push(c);
-    }
-    result
 }
 
 #[expect(

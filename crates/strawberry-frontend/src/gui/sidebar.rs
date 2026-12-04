@@ -9,6 +9,7 @@ use rfd::FileDialog;
 use strawberry_types::{
     BackendToolType, ChannelSelection, ChannelSet, CommandSender, PipelineCommand, PipelineState,
     ToolChannels, ToolId, ToolSummary, describe_channel, describe_lost_channels,
+    get_tool_instance_labels,
 };
 
 use super::{
@@ -37,23 +38,14 @@ pub struct ToolPanel {
 /// This struct tracks tool registrations for both the command pallete and the sidebar.
 pub struct ToolRegistration {
     kind: BackendToolType,
-    label: &'static str,
     /// Builds the tool's own controls; `None` for tools whose card holds only the shared ones.
     factory: Option<PanelFactory>,
 }
 
 impl ToolRegistration {
     /// Create `ToolRegistration` with its initial state and configuration.
-    pub const fn new(
-        kind: BackendToolType,
-        label: &'static str,
-        factory: Option<PanelFactory>,
-    ) -> Self {
-        Self {
-            kind,
-            label,
-            factory,
-        }
+    pub const fn new(kind: BackendToolType, factory: Option<PanelFactory>) -> Self {
+        Self { kind, factory }
     }
 }
 
@@ -534,7 +526,7 @@ impl ToolSidebar {
             .iter()
             .map(|tool| ToolChoice {
                 kind: tool.kind.clone(),
-                label: tool.label,
+                label: tool.kind.get_label(),
             })
             .collect()
     }
@@ -589,23 +581,12 @@ impl Render for ToolSidebar {
             self.drop_slot = None;
         }
         let pipeline = self.pipeline_tools();
+        let kinds: Vec<_> = pipeline.iter().map(|tool| tool.kind.clone()).collect();
+        let labels = get_tool_instance_labels(&kinds);
         let mut rows = Vec::new();
-        let mut occurrences: HashMap<BackendToolType, usize> = HashMap::new();
-        for (row, proxy) in pipeline.iter().enumerate() {
+        for ((row, proxy), label) in pipeline.iter().enumerate().zip(labels) {
             let Some(definition) = self.tools.iter().find(|tool| tool.kind == proxy.kind) else {
                 continue;
-            };
-            let ordinal = occurrences.entry(proxy.kind.clone()).or_default();
-            *ordinal = ordinal.saturating_add(1);
-            let repeated = pipeline
-                .iter()
-                .filter(|tool| tool.kind == proxy.kind)
-                .count()
-                > 1;
-            let label = if repeated {
-                format!("{} {}", definition.label, ordinal)
-            } else {
-                definition.label.to_string()
             };
             let tool = self.instances.entry(proxy.id).or_default();
             if tool.expanded {

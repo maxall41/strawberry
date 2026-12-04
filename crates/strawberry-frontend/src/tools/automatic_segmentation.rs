@@ -20,7 +20,7 @@ use strawberry_types::{
     AnnotationKind, AutomaticSegmentationMessage, AutomaticSegmentationState, BrushRadius,
     CLASS_PALETTE, ClassId, DatasetImportMode, DatasetOperation, MAX_CLASSES,
     PipelineObjectMessage, RgbColor, SegmentationClass, SegmentationOutputMode, StrokeId,
-    ToolFrontend, ToolState,
+    ToolFrontend, ToolState, describe_channel,
 };
 use strawberry_types::{CommandSender, ToolId};
 
@@ -1478,7 +1478,7 @@ impl Render for AutomaticSegmentationView {
                         .children((0..s.channel_count).map(|i| {
                             Self::button(
                                 ("segmentation-channel", i),
-                                format!("{}", i.saturating_add(1)),
+                                describe_channel(i),
                                 AutomaticSegmentationMessage::SelectChannel(i),
                                 cx,
                             )

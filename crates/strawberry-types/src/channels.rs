@@ -2,7 +2,6 @@ use anyhow::{Context as _, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fmt::{self, Display, Formatter};
-use std::iter;
 
 use crate::Dimension;
 
@@ -37,6 +36,12 @@ pub fn describe_lost_channels(lost: &ChannelSet) -> String {
 pub struct ChannelSet(BTreeSet<usize>);
 
 impl ChannelSet {
+    /// Create the set holding only `channel`.
+    #[must_use]
+    pub fn single(channel: usize) -> Self {
+        Self(BTreeSet::from([channel]))
+    }
+
     /// Return whether the set holds `channel`.
     #[must_use]
     pub fn contains(&self, channel: usize) -> bool {
@@ -260,9 +265,7 @@ impl ToolChannels {
         let count = self
             .input_channel_count
             .context("The tool's input channels are not known yet")?;
-        iter::once(channel)
-            .collect::<ChannelSet>()
-            .ensure_within_input(count)?;
+        ChannelSet::single(channel).ensure_within_input(count)?;
         if self.selection == ChannelSelection::All {
             self.selection = ChannelSelection::Only {
                 channels: (0..count).collect(),
