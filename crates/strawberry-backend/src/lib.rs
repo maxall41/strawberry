@@ -691,10 +691,12 @@ impl Pipeline {
             .tool_manager
             .tools
             .values()
-            .find(|tool| tool.is_enabled() && tool.has_pending_overlay())
-            .map(|tool| tool.iam().get_label().to_owned());
+            .position(|tool| tool.is_enabled() && tool.has_pending_overlay());
         match pending {
-            Some(name) if !self.overlay_activity_shown => {
+            Some(index) if !self.overlay_activity_shown => {
+                let Some(name) = self.tool_manager.get_tool_labels().into_iter().nth(index) else {
+                    return;
+                };
                 self.overlay_activity_shown = true;
                 let _ =
                     self.output_sender
