@@ -27,9 +27,7 @@ pub enum ChannelLossPolicy {
 pub struct ToolInstance {
     pub(crate) backend: Box<dyn ToolBackend>,
     tool_state_sender: watch::Sender<ToolState>,
-    /// The channel selection, or `None` for kinds that receive the whole input.
     pub(crate) channels: Option<ToolChannels>,
-    /// Selected channels lost from the input since the last lost-channel warning; runtime only.
     pub(crate) newly_lost_channels: ChannelSet,
 }
 impl ToolInstance {
@@ -273,8 +271,6 @@ impl ToolManager {
         let Some((index, _, tool)) = self.tools.get_full_mut(&id) else {
             return Ok(None);
         };
-        // The channel is checked against the input of the tool's last visit, which a move earlier
-        // in this command batch may change; the next pass then deselects it and warns.
         tool.toggle_channel(channel)?;
         Ok(tool.is_enabled().then_some(index))
     }

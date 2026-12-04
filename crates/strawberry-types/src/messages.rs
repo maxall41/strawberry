@@ -203,18 +203,12 @@ pub struct PlaneProgress {
 
 #[derive(Debug, Clone)]
 pub enum FrontendMessage {
-    ToolEvent {
-        id: super::ToolId,
-        event: Box<Self>,
-    },
+    ToolEvent { id: super::ToolId, event: Box<Self> },
     UserFeedback(String, FeedbackLevel),
     ReturnOverlays(crate::overlay::OverlayCollection),
     SnapToPosition(f32, f32),
-    /// Sent when a stage starts or reports new progress.
     PipelineProgress(PipelineProgress),
     PipelineFinished,
-    /// Warn that selected channels left their tools' inputs. Unlike `UserFeedback`, a newer
-    /// warning replaces one still on screen.
     LostChannelsWarning(String),
 }
 
@@ -246,12 +240,10 @@ pub enum PipelineCommand {
         enabled: bool,
     },
     SelectTool(Option<super::ToolId>),
-    /// Select or deselect one of a tool's input channels; channels are zero-based.
     ToggleToolChannel {
         id: super::ToolId,
         channel: usize,
     },
-    /// Clear a tool's warning about selected channels its input no longer has.
     DismissLostChannels(super::ToolId),
     MoveTool {
         id: super::ToolId,
@@ -282,8 +274,6 @@ pub enum PipelineCommand {
         arrangement: ImageArrangement,
         reply: CommandResult,
     },
-    /// Show the plane at `coordinates` of the output produced by `load_generation`; requests
-    /// made for an earlier load are ignored.
     SelectView {
         coordinates: Coordinates,
         load_generation: u64,

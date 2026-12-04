@@ -156,8 +156,6 @@ struct PrimaryViewer {
     annotation_images: HashMap<usize, (Arc<RgbaImage>, Arc<RenderImage>)>,
     snap_target: Option<(f32, f32)>,
     toasts: Vec<Entity<FeedbackModal>>,
-    /// The lost-channel warning toast, which newer lost-channel warnings replace rather than
-    /// stacking beside it.
     lost_channels_toast: Option<Entity<FeedbackModal>>,
     last_viewport_size: Option<gpui::Size<Pixels>>,
     image_directory: Arc<RwLock<Option<PathBuf>>>,

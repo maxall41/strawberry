@@ -41,7 +41,6 @@ struct ArchiveEntry {
     state: Value,
     #[serde(default)]
     assets: Vec<String>,
-    /// Missing in entries selecting every channel, including those saved before selections.
     #[serde(default)]
     channels: Option<ChannelSet>,
 }

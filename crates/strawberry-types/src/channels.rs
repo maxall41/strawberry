@@ -165,6 +165,7 @@ impl ChannelSelection {
 /// A tool's channel selection together with the channel count of the input it last received.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ToolChannels {
+    /// Selected channels
     selection: ChannelSelection,
     /// Channels in the input this tool received on the pipeline's last visit, or `None` before
     /// a pass after the latest image load reached it.
