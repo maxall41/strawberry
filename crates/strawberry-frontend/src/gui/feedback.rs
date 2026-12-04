@@ -1,19 +1,21 @@
-use crate::gui::{Button, ButtonVariant};
 use std::time::Duration;
 
-use gpui::prelude::FluentBuilder;
-use gpui::{Context, IntoElement, ParentElement, Render, Styled, Window, div};
+use gpui::{
+    App, Context, Div, Entity, FontWeight, IntoElement, ParentElement, Render, Styled, Task,
+    Window, div, px, relative,
+};
 use num_traits::ToPrimitive;
 use strawberry_types::FeedbackLevel;
 
-use super::theme;
+use super::{Button, ButtonVariant, icon::Icon, theme};
 
 pub struct FeedbackModal {
     pub message: String,
     pub level: FeedbackLevel,
-    pub show_toast: bool,
     pub progress: f32,
     pub marked_for_deletion: bool,
+    /// The running countdown; replacing or dropping the task cancels it.
+    auto_close: Option<Task<()>>,
 }
 
 impl FeedbackModal {
@@ -22,15 +24,23 @@ impl FeedbackModal {
         Self {
             message,
             level,
-            show_toast: true,
             progress: 1.0,
             marked_for_deletion: false,
+            auto_close: None,
         }
     }
 
-    /// Schedule this notification to close automatically.
-    pub fn enable_auto_close(cx: &Context<Self>) {
-        cx.spawn(async move |this, cx| {
+    /// Show a new message in this notification and restart its countdown.
+    pub fn restart(&mut self, message: String, cx: &mut Context<Self>) {
+        self.message = message;
+        self.progress = 1.0;
+        self.enable_auto_close(cx);
+        cx.notify();
+    }
+
+    /// Schedule this notification to close automatically, replacing any running countdown.
+    pub fn enable_auto_close(&mut self, cx: &Context<Self>) {
+        self.auto_close = Some(cx.spawn(async move |this, cx| {
             let total_duration = Duration::from_millis(3000);
             let update_interval = Duration::from_millis(16);
             let total_steps = total_duration
@@ -59,13 +69,11 @@ impl FeedbackModal {
             }
 
             this.update(cx, |this, cx| {
-                this.show_toast = false;
                 this.marked_for_deletion = true;
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        }));
     }
 }
 
@@ -74,77 +82,75 @@ impl Render for FeedbackModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bar_color = match self.level {
             FeedbackLevel::Success => theme::SUCCESS,
+            FeedbackLevel::Warning => theme::WARNING,
             FeedbackLevel::Error => theme::DANGER,
         };
         div()
-            .absolute()
-            .bottom_4()
-            .right_4()
             .w_80()
-            .when(self.show_toast, |el| {
-                el.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .bg(theme::SURFACE)
-                        .text_color(theme::TEXT)
-                        .rounded_lg()
-                        .shadow_xl()
-                        .border_1()
-                        .border_color(theme::BORDER_MUTED)
-                        .child(
-                            div()
-                                .mt_2()
-                                .mx_2()
-                                .h(gpui::px(4.))
-                                .bg(theme::SURFACE_DEEP)
-                                .rounded_full()
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .bg(bar_color)
-                                        .rounded_full()
-                                        .w(gpui::relative(self.progress))
-                                )
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .p_4()
-                                .child(
-                                    // Content
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .min_w_0()
-                                        .child(
-                                            div()
-                                                .text_sm()
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(self.message.clone())
-                                        )
-                                )
-                                .child(
-                                    // Close button
-                                    Button::new("feedback-render")
-                                        .variant(ButtonVariant::Ghost)
-                                        .flex_shrink_0()
-                                        .icon(crate::gui::icon::Icon::x().size(16.), "Dismiss notification")
-                                        .on_click(cx.listener(
-                                                |this: &mut Self,
-                                                 _event: &gpui::ClickEvent,
-                                                 _window: &mut Window,
-                                                 cx: &mut Context<Self>| {
-                                                    this.show_toast = false;
-                                                    this.marked_for_deletion = true;
-                                                    cx.notify();
-                                                }
-                                            ))
-                                )
-                        )
-                )
-            })
+            .flex()
+            .flex_col()
+            .bg(theme::SURFACE)
+            .text_color(theme::TEXT)
+            .rounded_lg()
+            .shadow_xl()
+            .border_1()
+            .border_color(theme::BORDER_MUTED)
+            .child(
+                div()
+                    .mt_2()
+                    .mx_2()
+                    .h(px(4.))
+                    .bg(theme::SURFACE_DEEP)
+                    .rounded_full()
+                    .child(
+                        div()
+                            .h_full()
+                            .bg(bar_color)
+                            .rounded_full()
+                            .w(relative(self.progress)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .p_4()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(self.message.clone()),
+                    )
+                    .child(
+                        Button::new("feedback-render")
+                            .variant(ButtonVariant::Ghost)
+                            .flex_shrink_0()
+                            .icon(Icon::x().size(16.), "Dismiss notification")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.marked_for_deletion = true;
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
+}
+
+/// Build the column of unfinished toasts anchored to the bottom-right corner of the area it
+/// overlays, oldest at the bottom; each toast takes the height its message needs.
+pub fn render_toast_stack(toasts: &[Entity<FeedbackModal>], cx: &App) -> Div {
+    div()
+        .absolute()
+        .bottom_9()
+        .right_9()
+        .flex()
+        .flex_col_reverse()
+        .gap_2()
+        .children(
+            toasts
+                .iter()
+                .filter(|toast| !toast.read(cx).marked_for_deletion)
+                .cloned(),
+        )
 }

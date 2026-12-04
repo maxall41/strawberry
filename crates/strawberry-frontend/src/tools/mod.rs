@@ -13,7 +13,6 @@ pub mod counter;
 pub mod decomposer;
 pub mod difference_of_gaussians;
 pub mod gaussian_blur;
-pub mod grayscale;
 pub mod local_maxima;
 pub mod morphology;
 pub mod nervetracer;

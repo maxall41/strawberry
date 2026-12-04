@@ -22,7 +22,7 @@ use gui::code_editor::{
     EditorCopy, EditorCut, EditorPaste, EditorRedo, EditorSelectAll, EditorUndo,
     KEY_CONTEXT as CODE_EDITOR_CONTEXT,
 };
-use gui::feedback::FeedbackModal;
+use gui::feedback::{FeedbackModal, render_toast_stack};
 use gui::generic_picker::PickerPaste;
 use gui::hyperstack_bar::{HyperstackBar, ViewSelected};
 use gui::hyperstack_importer::{HyperstackImporter, ImporterClosed};
@@ -156,6 +156,9 @@ struct PrimaryViewer {
     annotation_images: HashMap<usize, (Arc<RgbaImage>, Arc<RenderImage>)>,
     snap_target: Option<(f32, f32)>,
     toasts: Vec<Entity<FeedbackModal>>,
+    /// The lost-channel warning toast, which newer lost-channel warnings replace rather than
+    /// stacking beside it.
+    lost_channels_toast: Option<Entity<FeedbackModal>>,
     last_viewport_size: Option<gpui::Size<Pixels>>,
     image_directory: Arc<RwLock<Option<PathBuf>>>,
     image_loaded: bool,
@@ -320,6 +323,7 @@ impl PrimaryViewer {
                 let mut latest_overlays = None;
                 let mut latest_snap = None;
                 let mut toasts = Vec::new();
+                let mut latest_lost_channels = None;
                 let mut activity_events = Vec::new();
 
                 loop {
@@ -336,6 +340,9 @@ impl PrimaryViewer {
                                 activity_events.push(Some(progress));
                             }
                             FrontendMessage::PipelineFinished => activity_events.push(None),
+                            FrontendMessage::LostChannelsWarning(text) => {
+                                latest_lost_channels = Some(text);
+                            }
                             FrontendMessage::ToolEvent { event, .. } => match *event {
                                 FrontendMessage::UserFeedback(text, level) => {
                                     toasts.push((text, level));
@@ -361,6 +368,7 @@ impl PrimaryViewer {
                     && latest_overlays.is_none()
                     && latest_snap.is_none()
                     && toasts.is_empty()
+                    && latest_lost_channels.is_none()
                     && activity_events.is_empty()
                 {
                     if closed {
@@ -372,6 +380,9 @@ impl PrimaryViewer {
                 let result = this.update_in(cx, |this, window, cx| {
                     for (text, level) in toasts {
                         this.add_toast(text, level, cx);
+                    }
+                    if let Some(text) = latest_lost_channels {
+                        this.show_lost_channels_toast(text, cx);
                     }
                     for event in activity_events {
                         match event {
@@ -581,18 +592,38 @@ impl PrimaryViewer {
         .detach();
     }
 
-    /// Show a temporary notification at the requested feedback level.
-    fn add_toast(&mut self, text: String, level: FeedbackLevel, cx: &mut Context<Self>) {
+    /// Show a temporary notification at the requested feedback level and return it.
+    fn add_toast(
+        &mut self,
+        text: String,
+        level: FeedbackLevel,
+        cx: &mut Context<Self>,
+    ) -> Entity<FeedbackModal> {
         println!("Toast added {text}");
         let modal = cx.new(|cx| {
-            let modal = FeedbackModal::new(text, level);
-            FeedbackModal::enable_auto_close(cx);
+            let mut modal = FeedbackModal::new(text, level);
+            modal.enable_auto_close(cx);
             modal
         });
         self.toasts
             .retain(|toast| !toast.read(cx).marked_for_deletion);
-        self.toasts.push(modal);
+        self.toasts.push(modal.clone());
         cx.notify();
+        modal
+    }
+
+    /// Show a lost-channel warning, replacing the text of one still on screen and restarting
+    /// its countdown instead of stacking another toast.
+    fn show_lost_channels_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Some(toast) = self
+            .lost_channels_toast
+            .as_ref()
+            .filter(|toast| !toast.read(cx).marked_for_deletion)
+        {
+            toast.update(cx, |toast, cx| toast.restart(text, cx));
+        } else {
+            self.lost_channels_toast = Some(self.add_toast(text, FeedbackLevel::Warning, cx));
+        }
     }
 
     /// Prompt for input images and queue them for loading.
@@ -1241,13 +1272,7 @@ impl Render for PrimaryViewer {
                         .child(workspace_button("empty-open", "Open  ⌘L", OpenFile)),
                 )
             })
-            .children(self.toasts.iter().enumerate().map(|(index, toast)| {
-                div()
-                    .absolute()
-                    .bottom(px(f32::from(gpui::Pixels::from(index)).mul_add(90.0, 20.0)))
-                    .right(px(20.0))
-                    .child(toast.clone())
-            }))
+            .child(render_toast_stack(&self.toasts, cx))
             .when(self.image_loaded && !self.output_is_current, |el| {
                 el.child(
                     div()
@@ -1565,6 +1590,7 @@ fn main() -> Result<()> {
                     annotation_images: HashMap::new(),
                     snap_target: None,
                     toasts: vec![],
+                    lost_channels_toast: None,
                     last_viewport_size: None,
                     image_directory: primary_viewer_image_dir,
                     image_loaded: false,

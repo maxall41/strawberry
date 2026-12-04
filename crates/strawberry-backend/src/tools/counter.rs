@@ -356,6 +356,14 @@ impl ToolBackend for Counter {
 
     crate::impl_tool_cache!();
 
+    /// Clear every position's automatic detections, since no channel is left to detect them
+    /// in; manual counts stay.
+    fn clear_processed_results(&mut self) {
+        for counts in self.state.counts.values_mut() {
+            counts.auto.clear();
+        }
+    }
+
     /// Build the canvas overlays for the selected position's counts.
     fn get_overlays(&self, id: strawberry_types::ToolId) -> Option<crate::overlay::ToolOverlay> {
         // Only the overlay is rounded to f32; stored count positions remain exact integers.

@@ -1,17 +1,12 @@
 use crate::gui::Button;
-use crate::gui::actions::actions;
 use num_traits::ToPrimitive;
 use strawberry_types::{CommandSender, ToolId};
 
 use crate::gui::theme;
 use std::sync::{Arc, RwLock};
 
-use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Window, div,
-    prelude::*,
-};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, MouseDownEvent, Window, div, prelude::*};
 
-use crate::gui::ToggleButton;
 use crate::gui::value_control::{ValueControl, ValueControlConfig, ValueControlEvent};
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
 use strawberry_types::{PipelineObjectMessage, RollingBallMessage, RollingBallState, ToolState};
@@ -46,29 +41,6 @@ impl RollingBallView {
         spawn_message_processor(self, window, cx);
     }
 
-    /// Send the opposite enabled state to the backend.
-    fn toggle_enabled(&self, current_value: bool, _window: &Window, _cx: &mut Context<Self>) {
-        if let Err(e) = self.base.set_enabled(!current_value) {
-            eprintln!("Failed to send toggle enabled command: {e}");
-        }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &RollingBallToggleActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-
-        self.toggle_enabled(current_enabled, window, cx);
-    }
-
     /// Send the updated ball radius to the backend.
     fn update_ball_radius(&self, ball_radius: u32) {
         if let Err(e) = self
@@ -85,23 +57,6 @@ impl RollingBallView {
     fn adjust_ball_radius(&self, new_radius: u32) {
         let clamped_radius = new_radius.clamp(1, 200);
         self.update_ball_radius(clamped_radius);
-    }
-
-    /// Build the status for the rolling ball view.
-    fn render_status(state: &RollingBallState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_enabled = state.is_enabled;
-        ToggleButton::new(
-            "Enabled".to_string(),
-            is_enabled,
-            move |this: &mut Self,
-                  _event: &MouseDownEvent,
-                  window: &mut Window,
-                  cx: &mut Context<Self>| {
-                this.toggle_enabled(is_enabled, window, cx);
-            },
-        )
-        .with_keyboard_shortcut("⌘T")
-        .render(cx)
     }
 
     /// Build the ball radius control for the rolling ball view.
@@ -186,8 +141,6 @@ impl RollingBallView {
     }
 }
 
-actions!([RollingBallToggleActivity]);
-
 impl FrontendMessageHandler for RollingBallView {
     type State = RollingBallState;
 
@@ -233,25 +186,7 @@ impl FrontendMessageHandler for RollingBallView {
 impl Render for RollingBallView {
     /// Build the rolling ball view and its interaction handlers.
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let state = match self.state.read() {
-            Ok(state) => state.clone(),
-            Err(e) => {
-                eprintln!("Failed to read state for rendering: {e}");
-                return div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .bg(theme::WINDOW_BG)
-                    .w_full()
-                    .text_sm()
-                    .p_4()
-                    .text_color(theme::TEXT)
-                    .child("Error: Unable to read rolling ball state");
-            }
-        };
-
         div()
-            .key_context("RollingBallView")
             .track_focus(&self.focus_handle(cx))
             .flex()
             .flex_col()
@@ -272,8 +207,6 @@ impl Render for RollingBallView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_activity_action))
-            .child(Self::render_status(&state, cx))
             .child(self.render_controls_section(cx, window))
             .child(Self::render_presets_section(cx))
     }
@@ -285,13 +218,6 @@ impl ToolFrontend for RollingBallView {
         if !self.base.connect() {
             return;
         }
-
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            RollingBallToggleActivity,
-            Some("RollingBallView"),
-        )]);
-
         // Create and initialize ValueControl component
         let state = self
             .state

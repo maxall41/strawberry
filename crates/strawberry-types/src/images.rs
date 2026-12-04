@@ -5,6 +5,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Display, Formatter};
 use std::sync::Arc;
 
+use crate::ChannelSet;
+
 /// A hyperstack dimension. X and Y number the tiles of a mosaic; pixels stay inside each image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Dimension {
@@ -554,6 +556,41 @@ impl ImageCollection {
         self.planes
             .slice_axis_mut(Dimension::C.axis(), slice)
             .into_iter()
+    }
+
+    /// Return a collection of only the given channels, in channel order, sharing their planes.
+    ///
+    /// # Errors
+    /// Returns an error if the collection lacks one of the channels.
+    pub fn select_channels(&self, channels: &ChannelSet) -> Result<Self> {
+        channels.ensure_within_input(self.get_shape().c)?;
+        let indices: Vec<usize> = channels.iter().collect();
+        Ok(Self {
+            planes: self.planes.select(Dimension::C.axis(), &indices),
+        })
+    }
+
+    /// Replace the given channels with the planes of `processed`, which holds exactly those
+    /// channels in channel order, sharing its planes rather than copying their pixels.
+    ///
+    /// # Errors
+    /// Returns an error if the collection lacks one of the channels, or `processed` does not
+    /// have the shape of the channels it replaces.
+    pub fn replace_channels(&mut self, channels: &ChannelSet, processed: &Self) -> Result<()> {
+        channels.ensure_within_input(self.get_shape().c)?;
+        let expected = self.get_shape().with_extent(Dimension::C, channels.len());
+        ensure!(
+            processed.get_shape() == expected,
+            "Processing changed the images from {expected} to {}",
+            processed.get_shape()
+        );
+        let axis = Dimension::C.axis();
+        for (lane, channel) in channels.iter().enumerate() {
+            self.planes
+                .index_axis_mut(axis, channel)
+                .assign(&processed.planes.index_axis(axis, lane));
+        }
+        Ok(())
     }
 
     /// Return the coordinates where each group along `dimensions` starts, in storage order.

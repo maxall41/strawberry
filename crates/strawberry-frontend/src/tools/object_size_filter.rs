@@ -1,10 +1,7 @@
 use std::sync::{Arc, RwLock};
 use strawberry_types::{CommandSender, ToolId};
 
-use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Window, div,
-    prelude::*,
-};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, MouseDownEvent, Window, div, prelude::*};
 use num_traits::ToPrimitive;
 use strawberry_types::{
     ObjectSizeFilterMessage, ObjectSizeFilterMode, ObjectSizeFilterState, PipelineObjectMessage,
@@ -13,9 +10,7 @@ use strawberry_types::{
 
 use crate::{
     gui::{
-        Button, ToggleButton,
-        actions::actions,
-        tool_panel,
+        Button, tool_panel,
         value_control::{ValueControl, ValueControlConfig, ValueControlEvent},
     },
     tools::{FrontendMessageHandler, ToolBase, spawn_message_processor},
@@ -27,8 +22,6 @@ pub struct ObjectSizeFilterView {
     size_control: Option<Entity<ValueControl>>,
     mode_focus: tool_panel::ListFocus<usize>,
 }
-
-actions!([ObjectSizeFilterToggleActivity]);
 
 impl Focusable for ObjectSizeFilterView {
     /// Return the focus handle used for keyboard interaction.
@@ -68,21 +61,6 @@ impl ObjectSizeFilterView {
         self.send(PipelineObjectMessage::ObjectSizeFilterMessage(
             ObjectSizeFilterMessage::SetMode(mode),
         ));
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &ObjectSizeFilterToggleActivity,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        let enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-        let _ = self.base.set_enabled(!enabled);
     }
 
     /// Build the modes for the object size filter view.
@@ -173,7 +151,6 @@ impl Render for ObjectSizeFilterView {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         tool_panel::panel()
-            .key_context("ObjectSizeFilterView")
             .track_focus(&self.focus_handle(cx))
             .on_mouse_down(
                 gpui::MouseButton::Left,
@@ -181,18 +158,6 @@ impl Render for ObjectSizeFilterView {
                     this.base.select();
                     this.focus_handle(cx).focus(window, cx);
                 }),
-            )
-            .on_action(cx.listener(Self::toggle_activity_action))
-            .child(
-                ToggleButton::new(
-                    "Enabled".to_string(),
-                    state.is_enabled,
-                    move |this: &mut Self, _, _, _| {
-                        let _ = this.base.set_enabled(!state.is_enabled);
-                    },
-                )
-                .with_keyboard_shortcut("⌘T")
-                .render(cx),
             )
             .child(self.render_modes(state.mode, cx))
             .children(self.size_control.clone())
@@ -205,11 +170,6 @@ impl ToolFrontend for ObjectSizeFilterView {
         if !self.base.connect() {
             return;
         }
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            ObjectSizeFilterToggleActivity,
-            Some("ObjectSizeFilterView"),
-        )]);
         let size = self
             .state
             .read()

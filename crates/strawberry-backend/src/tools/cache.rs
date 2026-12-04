@@ -1,15 +1,16 @@
 use std::{
+    collections::HashMap,
     ptr,
     sync::{Arc, Weak},
 };
 
 use image::RgbaImage;
 use strawberry_types::{
-    AutomaticSegmentationState, ClassId, CompositorState, ContrastState, CounterMode, CounterState,
-    DecomposerState, DifferenceOfGaussiansState, GaussianBlurState, GrayscaleState,
-    ImageCollection, LocalMaximaState, MorphologyState, NerveTracerState, ObjectSizeFilterState,
-    RgbColor, RollingBallState, SegmentationOutputMode, Shape, SobelState, ThresholdState,
-    WatershedState,
+    AutomaticSegmentationState, CacheSlot, ChannelSet, ClassId, CompositorState, ContrastState,
+    CounterMode, CounterState, DecomposerState, DifferenceOfGaussiansState, GaussianBlurState,
+    GrayscaleState, ImageCollection, LocalMaximaState, MorphologyState, NerveTracerState,
+    ObjectSizeFilterState, RgbColor, RollingBallState, SegmentationOutputMode, Shape, SobelState,
+    ThresholdState, WatershedState,
 };
 
 pub trait SyncState {
@@ -103,7 +104,8 @@ fn matches_input(
 }
 
 pub struct ToolCache<TState: SyncState> {
-    cached_run: Option<CachedRun<TState::Settings>>,
+    // A tool uses either the `Together` slot or `Channel` slots, so this holds one output's worth.
+    runs: HashMap<CacheSlot, CachedRun<TState::Settings>>,
     cached_input: Option<ImageCollection>,
     reconciled: TState::Settings,
 }
@@ -113,7 +115,7 @@ impl<TState: SyncState> ToolCache<TState> {
     #[must_use]
     pub fn new(state: &TState) -> Self {
         Self {
-            cached_run: None,
+            runs: HashMap::new(),
             cached_input: None,
             reconciled: state.capture_settings(),
         }
@@ -130,23 +132,27 @@ impl<TState: SyncState> ToolCache<TState> {
         self.cached_input.as_ref()
     }
 
-    /// Check whether the input differs from the last run or the remembered canvas input.
+    /// Check whether the input differs from the run cached in `slot`, or from the remembered
+    /// canvas input when `Together` holds no run.
     #[must_use]
-    pub fn input_differs(&self, input: &ImageCollection) -> bool {
-        if let Some(cached) = &self.cached_run {
+    pub fn input_differs(&self, slot: CacheSlot, input: &ImageCollection) -> bool {
+        if let Some(cached) = self.runs.get(&slot) {
             return !matches_input(
                 input,
                 cached.input_shape,
                 cached.input_planes.iter().map(Weak::as_ptr),
             );
         }
-        self.cached_input.as_ref().is_some_and(|previous| {
-            !matches_input(
-                input,
-                previous.get_shape(),
-                previous.planes().map(Arc::as_ptr),
-            )
-        })
+        // The remembered input is the whole collection a run received, so it can only stand in
+        // for the entry covering that run.
+        slot == CacheSlot::Together
+            && self.cached_input.as_ref().is_some_and(|previous| {
+                !matches_input(
+                    input,
+                    previous.get_shape(),
+                    previous.planes().map(Arc::as_ptr),
+                )
+            })
     }
 
     /// Record current settings and report whether the processing settings changed.
@@ -158,34 +164,57 @@ impl<TState: SyncState> ToolCache<TState> {
         true
     }
 
-    /// Return cached images when the settings, shape, and ordered input planes still match.
+    /// Return the images cached in `slot` when the settings, shape, and ordered input planes
+    /// still match.
     #[must_use]
-    pub fn valid_output(&self, state: &TState, input: &ImageCollection) -> Option<ImageCollection> {
-        let cached = self.cached_run.as_ref()?;
-        if state.processing_differs(&cached.settings) || self.input_differs(input) {
+    pub fn valid_output(
+        &self,
+        state: &TState,
+        slot: CacheSlot,
+        input: &ImageCollection,
+    ) -> Option<ImageCollection> {
+        let cached = self.runs.get(&slot)?;
+        if state.processing_differs(&cached.settings) || self.input_differs(slot, input) {
             return None;
         }
         Some(cached.output.clone())
     }
 
-    /// Keep the output of a successful run with the input and settings that produced it.
+    /// Keep the output of a successful run in `slot` with the input and settings that produced it.
     pub fn store_output(
         &mut self,
         state: &TState,
+        slot: CacheSlot,
         input: &ImageCollection,
         output: ImageCollection,
     ) {
-        self.cached_run = Some(CachedRun {
-            settings: state.capture_settings(),
-            input_shape: input.get_shape(),
-            input_planes: input.planes().map(Arc::downgrade).collect(),
-            output,
+        self.runs.insert(
+            slot,
+            CachedRun {
+                settings: state.capture_settings(),
+                input_shape: input.get_shape(),
+                input_planes: input.planes().map(Arc::downgrade).collect(),
+                output,
+            },
+        );
+    }
+
+    /// Discard the run cached in one slot.
+    pub fn discard(&mut self, slot: CacheSlot) {
+        self.runs.remove(&slot);
+    }
+
+    /// Keep only the runs cached for these channels, leaving the `Together` slot untouched.
+    pub fn retain_channels(&mut self, channels: &ChannelSet) {
+        self.runs.retain(|slot, _| match slot {
+            CacheSlot::Together => true,
+            CacheSlot::Channel(channel) => channels.contains(*channel),
         });
     }
 
-    /// Clear the last run's reusable output while keeping input for canvas interaction.
+    /// Clear every slot's reusable output while keeping input for canvas interaction.
     pub fn invalidate(&mut self) {
-        self.cached_run = None;
+        self.runs.clear();
     }
 
     /// Clear cached output, its settings, and the remembered input.

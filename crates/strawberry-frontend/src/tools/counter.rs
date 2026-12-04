@@ -16,7 +16,7 @@ use gpui::{
 use rfd::FileDialog;
 use strawberry_backend::counter::io::read_marker_file;
 
-use crate::gui::{ToggleButton, icon::Icon, prompts::ask_annotation_placement};
+use crate::gui::{icon::Icon, prompts::ask_annotation_placement};
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
 use strawberry_types::{
     CountData, CountMessage, CounterMode, CounterState, CounterTool, PipelineObjectMessage,
@@ -294,29 +294,6 @@ impl CounterView {
         }
     }
 
-    /// Send the opposite enabled state to the backend.
-    fn toggle_enabled(&self, current_value: bool, _window: &Window, _cx: &Context<Self>) {
-        if let Err(e) = self.base.set_enabled(!current_value) {
-            eprintln!("Failed to send toggle enabled command: {e}");
-        }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &CounterToggleActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-
-        self.toggle_enabled(current_enabled, window, cx);
-    }
-
     /// Handle the keyboard action to place tool.
     fn place_tool_action(
         &mut self,
@@ -576,19 +553,6 @@ impl CounterView {
         {
             eprintln!("Failed to set counter mode: {error}");
         }
-    }
-
-    /// Build the status for the counter view.
-    fn render_status(state: &CounterState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let enabled = state.is_enabled;
-        ToggleButton::new(
-            "Enabled".into(),
-            enabled,
-            move |this: &mut Self, _, window, cx| this.toggle_enabled(enabled, window, cx),
-        )
-        .with_keyboard_shortcut("⌘T")
-        .with_no_margin()
-        .render(cx)
     }
 
     /// Build the mode toggle for the counter view.
@@ -1036,7 +1000,6 @@ impl CounterView {
 }
 
 actions!([
-    CounterToggleActivity,
     CounterPlaceTool,
     CounterDeleteTool,
     CounterLassoTool,
@@ -1130,7 +1093,6 @@ impl Render for CounterView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_activity_action))
             .on_action(cx.listener(Self::place_tool_action))
             .on_action(cx.listener(Self::delete_tool_action))
             .on_action(cx.listener(Self::lasso_tool_action))
@@ -1150,7 +1112,6 @@ impl Render for CounterView {
             .on_action(cx.listener(Self::select_count_type_7_action))
             .on_action(cx.listener(Self::select_count_type_8_action))
             .on_action(cx.listener(Self::select_count_type_9_action))
-            .child(Self::render_status(&state, cx))
             .child(Self::render_mode_toggle(&state, cx))
             .child(match state.mode {
                 CounterMode::Manual => div().child(self.render_manual_ui(&state, cx)),
@@ -1168,7 +1129,6 @@ impl ToolFrontend for CounterView {
         }
 
         cx.bind_keys([
-            KeyBinding::new("cmd-t", CounterToggleActivity, Some("CounterView")),
             KeyBinding::new("cmd-w", CounterPlaceTool, Some("CounterView")),
             KeyBinding::new("cmd-e", CounterDeleteTool, Some("CounterView")),
             KeyBinding::new("cmd-a", CounterLassoTool, Some("CounterView")),

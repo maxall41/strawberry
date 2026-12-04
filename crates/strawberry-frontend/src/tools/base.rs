@@ -27,15 +27,6 @@ impl ToolBase {
             .send(PipelineCommand::SubscribeTool { id: self.id, reply })
             .is_ok()
     }
-    /// Queue an enabled-state change for this tool instance.
-    pub fn set_enabled(&self, enabled: bool) -> Result<(), String> {
-        self.command_sender
-            .send(PipelineCommand::SetEnabled {
-                id: self.id,
-                enabled,
-            })
-            .map_err(|e| e.to_string())
-    }
     /// Select this tool instance in the backend.
     pub fn select(&self) {
         let _ = self

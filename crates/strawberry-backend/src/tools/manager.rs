@@ -3,26 +3,108 @@ use super::{
     LocalMaxima, Morphology, ObjectSizeFilter, RollingBall, Sobel, Threshold, Watershed,
     automatic_segmentation::AutomaticSegmentation, base::ToolEvents, nervetracer::NerveTracer,
 };
-use crate::utils::pipeline_io;
-use anyhow::anyhow;
+use crate::utils::pipeline_io::{self, SavedTool};
+use anyhow::{Context as _, anyhow, ensure};
 use indexmap::IndexMap;
-use std::{path::Path, sync::Arc};
+use std::{mem, path::Path, sync::Arc};
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
-    BackendToolType, PendingProcessing, PipelineState, Position, ToolBackend, ToolId, ToolState,
-    ToolSummary,
+    BackendToolType, ChannelHandling, ChannelSelection, ChannelSet, PendingProcessing,
+    PipelineState, Position, ToolBackend, ToolChannels, ToolId, ToolState, ToolSummary,
 };
 use tokio::sync::watch;
 
+/// What a stage does when its tool's selected channels are missing from its input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChannelLossPolicy {
+    /// Deselect the missing channels and warn about them, as the GUI does.
+    #[default]
+    Deselect,
+    /// Fail the stage of an enabled tool, so a batch never runs without a channel it selects.
+    Reject,
+}
+
 pub struct ToolInstance {
-    backend: Box<dyn ToolBackend>,
+    pub(crate) backend: Box<dyn ToolBackend>,
     tool_state_sender: watch::Sender<ToolState>,
+    /// The channel selection, or `None` for kinds that receive the whole input.
+    pub(crate) channels: Option<ToolChannels>,
+    /// Selected channels lost from the input since the last lost-channel warning; runtime only.
+    pub(crate) newly_lost_channels: ChannelSet,
 }
 impl ToolInstance {
     /// Subscribe to the latest state of this tool instance.
     #[must_use]
     pub fn subscribe_state(&self) -> watch::Receiver<ToolState> {
         self.tool_state_sender.subscribe()
+    }
+    /// Return and clear the selected channels lost since the last lost-channel warning.
+    pub fn take_newly_lost_channels(&mut self) -> ChannelSet {
+        mem::take(&mut self.newly_lost_channels)
+    }
+    /// Select or deselect one input channel, discarding a deselected channel's cached result at
+    /// once, even while the tool is disabled.
+    ///
+    /// # Errors
+    /// Returns an error if the kind takes no channel selection, the input's channels are
+    /// unknown, or the input lacks `channel`.
+    pub fn toggle_channel(&mut self, channel: usize) -> anyhow::Result<()> {
+        let channels = self
+            .channels
+            .as_mut()
+            .with_context(|| format!("{} takes no channel selection", self.backend.iam()))?;
+        channels.toggle_channel(channel)?;
+        self.backend
+            .retain_cached_channels(&channels.get_processed_channels());
+        Ok(())
+    }
+    /// Return whether the pipeline runs this tool: it is enabled and selects some channel.
+    #[must_use]
+    pub fn is_active_stage(&self) -> bool {
+        self.backend.is_enabled()
+            && self
+                .channels
+                .as_ref()
+                .is_none_or(|channels| !channels.get_selection().is_empty())
+    }
+    /// Replace the channel selection with one read from a pipeline archive, where `None` means
+    /// every channel.
+    ///
+    /// # Errors
+    /// Returns an error if channels are saved for a kind that takes no channel selection.
+    pub fn load_channel_selection(&mut self, saved: Option<ChannelSet>) -> anyhow::Result<()> {
+        match &mut self.channels {
+            Some(channels) => *channels = ToolChannels::new(ChannelSelection::from_saved(saved)),
+            None => ensure!(
+                saved.is_none(),
+                "{} takes no channel selection",
+                self.backend.iam()
+            ),
+        }
+        Ok(())
+    }
+    /// Return the channels to save in a pipeline archive, or `None` for every channel.
+    #[must_use]
+    pub fn get_saved_channels(&self) -> Option<&ChannelSet> {
+        self.channels
+            .as_ref()
+            .and_then(|channels| channels.get_selection().get_saved_channels())
+    }
+    /// Forget the input's channel count until the next pass reaches this tool.
+    pub const fn reset_input_channel_count(&mut self) {
+        if let Some(channels) = &mut self.channels {
+            channels.reset_input_channel_count();
+        }
+    }
+    /// Return the name stage errors give this tool at the zero-based stack `index`, such as
+    /// `GaussianBlur (tool 2)`.
+    #[must_use]
+    pub fn get_stage_label(&self, index: usize) -> String {
+        format!(
+            "{:?} (tool {})",
+            self.backend.iam(),
+            index.saturating_add(1)
+        )
     }
 }
 impl std::ops::Deref for ToolInstance {
@@ -47,6 +129,8 @@ pub struct ToolManager {
     gpu: Arc<GpuImageProcessor>,
     next_tool_id: u64,
     processing_order: Vec<ToolId>,
+    /// How stages treat selected channels missing from their input; batch runs reject them.
+    pub(crate) channel_loss: ChannelLossPolicy,
 }
 impl ToolManager {
     /// Create an empty tool manager sharing the supplied GPU processor.
@@ -59,6 +143,7 @@ impl ToolManager {
             gpu,
             next_tool_id: 1,
             processing_order: vec![],
+            channel_loss: ChannelLossPolicy::default(),
         }
     }
     /// Subscribe to ordered tool summaries and the selected instance.
@@ -111,6 +196,9 @@ impl ToolManager {
         Ok(ToolInstance {
             backend,
             tool_state_sender,
+            channels: matches!(kind.get_channel_handling(), ChannelHandling::Selected(_))
+                .then(ToolChannels::default),
+            newly_lost_channels: ChannelSet::default(),
         })
     }
     /// Create, enable, and select a new tool instance editing the viewed `position`.
@@ -176,6 +264,30 @@ impl ToolManager {
         self.tools.move_index(from, to);
         Some(from.min(to))
     }
+    /// Toggle one input channel of a tool, returning its stack index when the change needs
+    /// processing because the tool is enabled.
+    ///
+    /// # Errors
+    /// Returns an error if the tool takes no channel selection or cannot select `channel`.
+    pub fn toggle_channel(&mut self, id: ToolId, channel: usize) -> anyhow::Result<Option<usize>> {
+        let Some((index, _, tool)) = self.tools.get_full_mut(&id) else {
+            return Ok(None);
+        };
+        // The channel is checked against the input of the tool's last visit, which a move earlier
+        // in this command batch may change; the next pass then deselects it and warns.
+        tool.toggle_channel(channel)?;
+        Ok(tool.is_enabled().then_some(index))
+    }
+    /// Clear a tool's warning about selected channels its input no longer has.
+    pub fn dismiss_lost_channels(&mut self, id: ToolId) {
+        if let Some(channels) = self
+            .tools
+            .get_mut(&id)
+            .and_then(|tool| tool.channels.as_mut())
+        {
+            channels.dismiss_lost_channels();
+        }
+    }
     /// Request processing from the first changed enabled tool position.
     pub fn reconcile(&mut self, pending: &mut PendingProcessing) {
         let current: Vec<_> = self
@@ -223,6 +335,7 @@ impl ToolManager {
                     id: *id,
                     kind: tool.iam(),
                     is_enabled: tool.is_enabled(),
+                    channels: tool.channels.clone(),
                 })
                 .collect(),
         };
@@ -236,7 +349,7 @@ impl ToolManager {
         });
         changed
     }
-    /// Save tool settings and assets to a pipeline archive.
+    /// Save tool settings, assets, and channel selections to a pipeline archive.
     ///
     /// # Errors
     /// Returns an error if tool assets cannot be serialized or the archive cannot be written.
@@ -244,12 +357,18 @@ impl ToolManager {
         let entries = self
             .tools
             .values()
-            .map(|tool| Ok((tool.get_state(), tool.pipeline_assets()?)))
+            .map(|tool| {
+                Ok(SavedTool {
+                    state: tool.get_state(),
+                    assets: tool.pipeline_assets()?,
+                    channels: tool.get_saved_channels().cloned(),
+                })
+            })
             .collect::<anyhow::Result<Vec<_>>>()?;
         pipeline_io::save(path, &entries)
     }
     /// Replace the pipeline with validated tool instances from an archive, editing the viewed
-    /// `position`.
+    /// `position`. Batch runs (`cli`) then reject selected channels their images lack.
     ///
     /// # Errors
     /// Returns an error if the archive, settings, or assets cannot be loaded or
@@ -265,6 +384,7 @@ impl ToolManager {
             let kind = entry.kind()?;
             let mut tool = self.create(&kind, position).await?;
             tool.load_persisted_state(entry.state, &entry.assets, cli)?;
+            tool.load_channel_selection(entry.channels)?;
             // Loading replaces runtime-only state, including the position selection.
             tool.select_position(position);
             tool.get_state().validate()?;
@@ -275,6 +395,11 @@ impl ToolManager {
         }
         self.select(None);
         self.tools = candidate;
+        self.channel_loss = if cli {
+            ChannelLossPolicy::Reject
+        } else {
+            ChannelLossPolicy::Deselect
+        };
         Ok(())
     }
 }

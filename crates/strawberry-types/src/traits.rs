@@ -2,8 +2,8 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use crate::{
-    BackendToolType, ImageCollection, PersistedState, PipelineObjectMessage, PlaneProgress,
-    Position, Shape, ToolInput, ToolState, overlay::ToolOverlay,
+    BackendToolType, CacheSlot, ChannelSet, ImageCollection, PersistedState, PipelineObjectMessage,
+    PlaneProgress, Position, Shape, ToolInput, ToolState, overlay::ToolOverlay,
 };
 
 /// Named files stored alongside a tool's configuration in a pipeline archive.
@@ -54,7 +54,8 @@ impl<I: Iterator> Iterator for PlaneProgressIter<I> {
 #[async_trait]
 pub trait ToolBackend: Send + Sync {
     /// Process the images of the collection in place. Stages that work plane by plane report
-    /// one completed plane per output plane.
+    /// one completed plane per output plane. For tools that take a channel selection, the
+    /// collection may hold only the selected channels.
     /// # Errors
     /// Returns an error if processing fails.
     async fn process(
@@ -169,19 +170,35 @@ pub trait ToolBackend: Send + Sync {
         None
     }
 
-    /// Return cached output for the supplied input and current processing settings.
-    fn valid_cached_output(&self, _input: &ImageCollection) -> Option<ImageCollection> {
+    /// Return the output cached in `slot` for the supplied input and current processing settings.
+    fn valid_cached_output(
+        &self,
+        _slot: CacheSlot,
+        _input: &ImageCollection,
+    ) -> Option<ImageCollection> {
         None
     }
 
     /// Refresh transient state when a processing pass restores this tool's output.
     fn refresh_after_cache_hit(&mut self) {}
 
-    /// Cache the output of a successful run for the supplied input.
-    fn set_cached_output(&mut self, _input: &ImageCollection, _output: ImageCollection) {}
+    /// Cache the output of a successful run for the supplied input in `slot`.
+    fn set_cached_output(
+        &mut self,
+        _slot: CacheSlot,
+        _input: &ImageCollection,
+        _output: ImageCollection,
+    ) {
+    }
 
-    /// Clear a bypassed tool's retained input and output if its upstream images have changed.
-    fn reconcile_bypassed_input(&mut self, _input: &ImageCollection) {}
+    /// Clear what a bypassed tool retains for `slot` if the upstream images keying it changed.
+    fn reconcile_bypassed_input(&mut self, _slot: CacheSlot, _input: &ImageCollection) {}
+
+    /// Keep only the cached results of these channels, discarding every other channel's entry.
+    fn retain_cached_channels(&mut self, _channels: &ChannelSet) {}
+
+    /// Drop results derived from processed channels, for when the tool is left with none.
+    fn clear_processed_results(&mut self) {}
 
     /// Invalidate reusable output while retaining input needed for canvas interactions.
     fn invalidate_cached_output(&mut self) {

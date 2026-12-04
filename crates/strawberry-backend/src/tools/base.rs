@@ -67,29 +67,47 @@ macro_rules! impl_tool_cache {
             self.cache.reconcile(&self.state);
         }
 
-        /// Return cached output when its input and processing settings still match.
+        /// Return the output cached in `slot` when its input and processing settings still match.
         fn valid_cached_output(
             &self,
+            slot: strawberry_types::CacheSlot,
             input: &strawberry_types::ImageCollection,
         ) -> Option<strawberry_types::ImageCollection> {
-            self.cache.valid_output(&self.state, input)
+            self.cache.valid_output(&self.state, slot, input)
         }
 
-        /// Cache processed images together with their input and settings.
+        /// Cache processed images in `slot` together with their input and settings.
         fn set_cached_output(
             &mut self,
+            slot: strawberry_types::CacheSlot,
             input: &strawberry_types::ImageCollection,
             output: strawberry_types::ImageCollection,
         ) {
-            self.cache.store_output(&self.state, input, output);
+            self.cache.store_output(&self.state, slot, input, output);
         }
 
-        /// Discard retained data when the bypassed input changes.
-        fn reconcile_bypassed_input(&mut self, input: &strawberry_types::ImageCollection) {
-            if self.cache.input_differs(input) {
-                self.invalidate_cache();
-                $(self.$replace_input(input.get_shape());)?
+        /// Discard what is retained for `slot` when the bypassed input keying it changes: a
+        /// channel's entry alone, or everything derived from the whole input.
+        fn reconcile_bypassed_input(
+            &mut self,
+            slot: strawberry_types::CacheSlot,
+            input: &strawberry_types::ImageCollection,
+        ) {
+            if !self.cache.input_differs(slot, input) {
+                return;
             }
+            match slot {
+                strawberry_types::CacheSlot::Together => {
+                    self.invalidate_cache();
+                    $(self.$replace_input(input.get_shape());)?
+                }
+                strawberry_types::CacheSlot::Channel(_) => self.cache.discard(slot),
+            }
+        }
+
+        /// Keep only the cached results of these channels.
+        fn retain_cached_channels(&mut self, channels: &strawberry_types::ChannelSet) {
+            self.cache.retain_channels(channels);
         }
 
         /// Discard cached output and the remembered input.

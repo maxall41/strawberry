@@ -177,6 +177,7 @@ pub enum PipelineObjectMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedbackLevel {
     Success,
+    Warning,
     Error,
 }
 
@@ -212,6 +213,9 @@ pub enum FrontendMessage {
     /// Sent when a stage starts or reports new progress.
     PipelineProgress(PipelineProgress),
     PipelineFinished,
+    /// Warn that selected channels left their tools' inputs. Unlike `UserFeedback`, a newer
+    /// warning replaces one still on screen.
+    LostChannelsWarning(String),
 }
 
 impl FrontendMessage {
@@ -242,6 +246,13 @@ pub enum PipelineCommand {
         enabled: bool,
     },
     SelectTool(Option<super::ToolId>),
+    /// Select or deselect one of a tool's input channels; channels are zero-based.
+    ToggleToolChannel {
+        id: super::ToolId,
+        channel: usize,
+    },
+    /// Clear a tool's warning about selected channels its input no longer has.
+    DismissLostChannels(super::ToolId),
     MoveTool {
         id: super::ToolId,
         before: Option<super::ToolId>,
