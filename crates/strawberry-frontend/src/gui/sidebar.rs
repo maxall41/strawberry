@@ -1,25 +1,34 @@
-use crate::gui::{Button, ButtonVariant};
 use std::{collections::HashMap, rc::Rc};
 
 use gpui::{
-    AnyView, App, Bounds, Context, DragMoveEvent, EventEmitter, FocusHandle, Focusable, FontWeight,
-    Pixels, Point, Render, ScrollHandle, Window, div, prelude::*, px,
+    AnyElement, AnyView, App, Bounds, Context, Div, DragMoveEvent, EventEmitter, FocusHandle,
+    Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Point, Render, ScrollHandle, Window,
+    div, prelude::*, px,
 };
 use rfd::FileDialog;
 use strawberry_types::{
-    BackendToolType, CommandSender, PipelineCommand, PipelineState, ToolId, ToolSummary,
+    BackendToolType, ChannelSelection, ChannelSet, CommandSender, PipelineCommand, PipelineState,
+    ToolChannels, ToolId, ToolSummary, describe_channel, describe_lost_channels,
+    get_tool_instance_labels,
 };
 
 use super::{
+    Button, ButtonVariant, ToggleButton,
+    actions::actions,
     busy::BusyOverlay,
     icon::Icon,
-    theme,
+    theme, tool_panel,
     tool_picker::{ToolChoice, ToolPicker, ToolPickerEvent},
     tooltip::TooltipView,
 };
 
-type PanelFactory = Rc<dyn Fn(ToolId, &mut Window, &mut App) -> ToolPanel>;
+pub type PanelFactory = Rc<dyn Fn(ToolId, &mut Window, &mut App) -> ToolPanel>;
 const SLOT_HEIGHT: f32 = 8.0;
+const KEY_CONTEXT: &str = "ToolSidebar";
+/// Wide enough for a two-digit channel label, so toggles line up in columns as they wrap.
+const CHANNEL_TOGGLE_WIDTH: f32 = 44.0;
+
+actions!([ToggleSelectedToolEnabled]);
 
 pub struct ToolPanel {
     pub view: AnyView,
@@ -29,22 +38,14 @@ pub struct ToolPanel {
 /// This struct tracks tool registrations for both the command pallete and the sidebar.
 pub struct ToolRegistration {
     kind: BackendToolType,
-    label: &'static str,
-    factory: PanelFactory,
+    /// Builds the tool's own controls; `None` for tools whose card holds only the shared ones.
+    factory: Option<PanelFactory>,
 }
 
 impl ToolRegistration {
     /// Create `ToolRegistration` with its initial state and configuration.
-    pub fn new(
-        kind: BackendToolType,
-        label: &'static str,
-        factory: impl Fn(ToolId, &mut Window, &mut App) -> ToolPanel + 'static,
-    ) -> Self {
-        Self {
-            kind,
-            label,
-            factory: Rc::new(factory),
-        }
+    pub const fn new(kind: BackendToolType, factory: Option<PanelFactory>) -> Self {
+        Self { kind, factory }
     }
 }
 
@@ -52,6 +53,7 @@ impl ToolRegistration {
 struct InstancePanel {
     panel: Option<ToolPanel>,
     expanded: bool,
+    channels_open: bool,
 }
 
 #[derive(Clone)]
@@ -121,7 +123,7 @@ impl ToolSidebar {
                                 id,
                                 InstancePanel {
                                     expanded: true,
-                                    panel: None,
+                                    ..InstancePanel::default()
                                 },
                             );
                             this.focus_requested = Some(id);
@@ -139,6 +141,11 @@ impl ToolSidebar {
             }
         })
         .detach();
+        cx.bind_keys([KeyBinding::new(
+            "cmd-t",
+            ToggleSelectedToolEnabled,
+            Some(KEY_CONTEXT),
+        )]);
         Self {
             tools: Vec::new(),
             instances: HashMap::new(),
@@ -189,6 +196,36 @@ impl ToolSidebar {
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
+    /// Queue an enabled-state change for a tool instance.
+    fn set_tool_enabled(&self, id: ToolId, enabled: bool) {
+        let _ = self
+            .sender
+            .send(PipelineCommand::SetEnabled { id, enabled });
+    }
+
+    /// Flip the enabled state of the selected tool, for the ⌘T shortcut.
+    fn toggle_selected_tool_enabled(
+        &mut self,
+        _: &ToggleSelectedToolEnabled,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if let Some(tool) = self
+            .state
+            .selected_tool
+            .and_then(|id| self.state.tools.iter().find(|tool| tool.id == id))
+        {
+            self.set_tool_enabled(tool.id, !tool.is_enabled);
+        }
+    }
+
+    /// Show or hide a tool's channel toggles.
+    fn toggle_channels_open(&mut self, id: ToolId, cx: &mut Context<Self>) {
+        let tool = self.instances.entry(id).or_default();
+        tool.channels_open = !tool.channels_open;
+        cx.notify();
+    }
+
     /// Select a tool and toggle its controls in the sidebar.
     fn toggle_expanded(&mut self, id: ToolId, window: &mut Window, cx: &mut Context<Self>) {
         let _ = self.sender.send(PipelineCommand::SelectTool(Some(id)));
@@ -275,30 +312,20 @@ impl ToolSidebar {
         cx.notify();
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Keep tool card layout and bindings together"
-    )]
-    /// Build the row for the sidebar view.
+    /// Build one tool card: its drop slot, its header and, when expanded, the controls every
+    /// tool shares followed by the tool's own panel.
     fn render_row(
         &self,
         row: usize,
         count: usize,
-        id: ToolId,
+        summary: &ToolSummary,
         label: String,
-        enabled: bool,
         cx: &Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> AnyElement {
+        let id = summary.id;
         let Some(tool) = self.instances.get(&id) else {
             return div().into_any_element();
         };
-        let dragged = self.drag_tool == Some(id);
-        let payload = DraggedTool {
-            id,
-            label: label.clone(),
-            width: px((f32::from(self.scroll.bounds().size.width) - 16.0).max(120.0)),
-        };
-        let entity = cx.entity();
         div()
             .flex()
             .flex_none()
@@ -318,105 +345,21 @@ impl ToolSidebar {
                         theme::BORDER_MUTED
                     })
                     .on_mouse_down(
-                        gpui::MouseButton::Left,
+                        MouseButton::Left,
                         cx.listener(move |this, _, _, _| {
                             let _ = this.sender.send(PipelineCommand::SelectTool(Some(id)));
                         }),
                     )
                     .overflow_hidden()
                     .bg(theme::WINDOW_BG)
-                    .when(dragged, |el| el.opacity(0.4))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .h(px(38.))
-                            .px_2()
-                            .bg(theme::SURFACE)
-                            .child(
-                                div()
-                                    .id(("tool-drag-handle", id.0))
-                                    .w(px(20.))
-                                    .h(px(24.))
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_sm()
-                                    .cursor_grab()
-                                    .hover(|style| style.bg(theme::CONTROL_HOVER))
-                                    .text_color(theme::TEXT_MUTED)
-                                    .child(drag_grip())
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| TooltipView {
-                                            text: "Drag to reorder".into(),
-                                        })
-                                        .into()
-                                    })
-                                    .on_drag(payload, move |dragged, _, _, cx| {
-                                        entity.update(cx, |this, cx| {
-                                            this.drag_tool = Some(dragged.id);
-                                            this.drop_slot = Some(row);
-                                            cx.notify();
-                                        });
-                                        cx.new(|_| ToolDragPreview(dragged.clone()))
-                                    }),
-                            )
-                            .child(
-                                Button::new(("tool-expand", id.0))
-                                    .variant(ButtonVariant::Ghost)
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .px_1()
-                                    .h_full()
-                                    .justify_start()
-                                    .aria_expanded(tool.expanded)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(
-                                        div()
-                                            .w(px(20.))
-                                            .h(px(24.))
-                                            .flex_none()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(
-                                                Icon::disclosure(tool.expanded)
-                                                    .size(16.)
-                                                    .color(theme::TEXT_MUTED),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_color(if enabled {
-                                                theme::TEXT
-                                            } else {
-                                                theme::TEXT_MUTED
-                                            })
-                                            .child(label),
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.toggle_expanded(id, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new(("tool-remove", id.0))
-                                    .variant(ButtonVariant::Ghost)
-                                    .icon(
-                                        Icon::x().size(16.).color(theme::TEXT_MUTED),
-                                        "Remove tool",
-                                    )
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.remove_tool(id, window, cx);
-                                    })),
-                            ),
-                    )
+                    .when(self.drag_tool == Some(id), |el| el.opacity(0.4))
+                    .child(self.render_header(row, summary, label, tool.expanded, cx))
                     .when(tool.expanded, |el| {
                         el.child(
                             div()
                                 .border_t_1()
                                 .border_color(theme::BORDER_MUTED)
+                                .child(self.render_shared_controls(summary, tool, cx))
                                 .children(tool.panel.as_ref().map(|panel| panel.view.clone())),
                         )
                     })
@@ -429,13 +372,161 @@ impl ToolSidebar {
             .into_any_element()
     }
 
+    /// Build a card's header: drag grip, disclosure and label, channel badge, and remove button.
+    fn render_header(
+        &self,
+        row: usize,
+        summary: &ToolSummary,
+        label: String,
+        expanded: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = summary.id;
+        let payload = DraggedTool {
+            id,
+            label: label.clone(),
+            width: px((f32::from(self.scroll.bounds().size.width) - 16.0).max(120.0)),
+        };
+        let entity = cx.entity();
+        div()
+            .flex()
+            .items_center()
+            .h(px(38.))
+            .px_2()
+            .bg(theme::SURFACE)
+            .child(
+                div()
+                    .id(("tool-drag-handle", id.0))
+                    .w(px(20.))
+                    .h(px(24.))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_sm()
+                    .cursor_grab()
+                    .hover(|style| style.bg(theme::CONTROL_HOVER))
+                    .text_color(theme::TEXT_MUTED)
+                    .child(drag_grip())
+                    .tooltip(|_, cx| {
+                        cx.new(|_| TooltipView {
+                            text: "Drag to reorder".into(),
+                        })
+                        .into()
+                    })
+                    .on_drag(payload, move |dragged, _, _, cx| {
+                        entity.update(cx, |this, cx| {
+                            this.drag_tool = Some(dragged.id);
+                            this.drop_slot = Some(row);
+                            cx.notify();
+                        });
+                        cx.new(|_| ToolDragPreview(dragged.clone()))
+                    }),
+            )
+            .child(
+                Button::new(("tool-expand", id.0))
+                    .variant(ButtonVariant::Ghost)
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .px_1()
+                    .h_full()
+                    .justify_start()
+                    .aria_expanded(expanded)
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(
+                        div()
+                            .w(px(20.))
+                            .h(px(24.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                Icon::disclosure(expanded)
+                                    .size(16.)
+                                    .color(theme::TEXT_MUTED),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if summary.is_enabled {
+                                theme::TEXT
+                            } else {
+                                theme::TEXT_MUTED
+                            })
+                            .child(label),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.toggle_expanded(id, window, cx);
+                    })),
+            )
+            .children(summary.channels.as_ref().and_then(render_channel_badge))
+            .child(
+                Button::new(("tool-remove", id.0))
+                    .variant(ButtonVariant::Ghost)
+                    .icon(Icon::x().size(16.).color(theme::TEXT_MUTED), "Remove tool")
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.remove_tool(id, window, cx);
+                    })),
+            )
+    }
+
+    /// Build the controls every expanded card shows above the tool's own panel: the Enabled
+    /// switch and, for tools that take a channel selection, the Channels section.
+    fn render_shared_controls(
+        &self,
+        summary: &ToolSummary,
+        tool: &InstancePanel,
+        cx: &Context<Self>,
+    ) -> Div {
+        let id = summary.id;
+        let enabled = summary.is_enabled;
+        // Focus stays inside the card so ⌘T reaches the sidebar after a click on the switch,
+        // which takes no focus itself. Buttons stop mouse-down propagation, so selection
+        // happens in the capture phase.
+        let focus = tool
+            .panel
+            .as_ref()
+            .map_or_else(|| self.focus_handle.clone(), |panel| panel.focus.clone());
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .pt_4()
+            .when(tool.panel.is_none(), Styled::pb_4)
+            .text_sm()
+            .capture_any_mouse_down(cx.listener(move |this, _, window, cx| {
+                let _ = this.sender.send(PipelineCommand::SelectTool(Some(id)));
+                focus.focus(window, cx);
+            }))
+            .child(
+                ToggleButton::new(
+                    "Enabled".into(),
+                    enabled,
+                    move |this: &mut Self, _, _, _| this.set_tool_enabled(id, !enabled),
+                )
+                .with_keyboard_shortcut("⌘T")
+                .with_no_margin()
+                .render(cx),
+            )
+            .children(
+                summary.channels.as_ref().and_then(|channels| {
+                    render_channel_section(id, channels, tool.channels_open, cx)
+                }),
+            )
+    }
+
     /// Build the choices offered by the add-tool picker.
     fn available_tools(&self) -> Vec<ToolChoice> {
         self.tools
             .iter()
             .map(|tool| ToolChoice {
                 kind: tool.kind.clone(),
-                label: tool.label,
+                label: tool.kind.get_label(),
             })
             .collect()
     }
@@ -490,38 +581,30 @@ impl Render for ToolSidebar {
             self.drop_slot = None;
         }
         let pipeline = self.pipeline_tools();
+        let kinds: Vec<_> = pipeline.iter().map(|tool| tool.kind.clone()).collect();
+        let labels = get_tool_instance_labels(&kinds);
         let mut rows = Vec::new();
-        let mut occurrences: HashMap<BackendToolType, usize> = HashMap::new();
-        for (row, proxy) in pipeline.iter().enumerate() {
+        for ((row, proxy), label) in pipeline.iter().enumerate().zip(labels) {
             let Some(definition) = self.tools.iter().find(|tool| tool.kind == proxy.kind) else {
                 continue;
             };
-            let ordinal = occurrences.entry(proxy.kind.clone()).or_default();
-            *ordinal = ordinal.saturating_add(1);
-            let repeated = pipeline
-                .iter()
-                .filter(|tool| tool.kind == proxy.kind)
-                .count()
-                > 1;
-            let label = if repeated {
-                format!("{} {}", definition.label, ordinal)
-            } else {
-                definition.label.to_string()
-            };
             let tool = self.instances.entry(proxy.id).or_default();
             if tool.expanded {
-                if tool.panel.is_none() {
-                    tool.panel = Some((definition.factory)(proxy.id, window, cx));
+                if tool.panel.is_none()
+                    && let Some(factory) = &definition.factory
+                {
+                    tool.panel = Some(factory(proxy.id, window, cx));
                 }
                 if self.focus_requested == Some(proxy.id) {
-                    if let Some(panel) = &tool.panel {
-                        panel.focus.focus(window, cx);
-                    }
+                    tool.panel
+                        .as_ref()
+                        .map_or(&self.focus_handle, |panel| &panel.focus)
+                        .focus(window, cx);
                     self.scroll.scroll_to_top_of_item(row);
                     self.focus_requested = None;
                 }
             }
-            rows.push(self.render_row(row, pipeline.len(), proxy.id, label, proxy.is_enabled, cx));
+            rows.push(self.render_row(row, pipeline.len(), proxy, label, cx));
         }
         div()
             .id("pipeline-sidebar")
@@ -530,7 +613,9 @@ impl Render for ToolSidebar {
             .flex_col()
             .size_full()
             .min_h_0()
+            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(Self::toggle_selected_tool_enabled))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if this.add_menu.take().is_some() {
                     this.focus_handle.focus(window, cx);
@@ -638,6 +723,158 @@ impl Render for ToolSidebar {
     }
 }
 
+/// Build the header badge summarising a channel selection, or `None` while it follows every
+/// channel. It turns amber when selected channels have left the tool's input.
+fn render_channel_badge(channels: &ToolChannels) -> Option<Div> {
+    let ChannelSelection::Only {
+        channels: selected, ..
+    } = channels.get_selection()
+    else {
+        return None;
+    };
+    let lost = !channels.get_lost_channels().is_empty();
+    let text = if selected.is_empty() {
+        "None".to_string()
+    } else {
+        selected.to_string()
+    };
+    Some(
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(20.))
+            .mr_1()
+            .px(px(6.))
+            .rounded_sm()
+            .bg(theme::SURFACE_DEEP)
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .whitespace_nowrap()
+            .text_color(if lost {
+                theme::WARNING
+            } else {
+                theme::TEXT_MUTED
+            })
+            .when(lost, |el| el.child(Icon::warning().color(theme::WARNING)))
+            .child(text),
+    )
+}
+
+/// Build the collapsible Channels section, or `None` until a pass has told the tool how many
+/// channels its input has.
+fn render_channel_section(
+    id: ToolId,
+    channels: &ToolChannels,
+    open: bool,
+    cx: &Context<ToolSidebar>,
+) -> Option<Div> {
+    let input_channel_count = channels.get_input_channel_count()?;
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .min_w_0()
+            .child(
+                Button::new(("tool-channels-disclosure", id.0))
+                    .variant(ButtonVariant::Ghost)
+                    .compact()
+                    // Sized like the Enabled label above, since both head shared controls.
+                    .text_sm()
+                    .justify_start()
+                    .px_0()
+                    .aria_expanded(open)
+                    .child(Icon::disclosure(open).color(theme::TEXT_MUTED))
+                    .label("Channels")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_channels_open(id, cx);
+                    })),
+            )
+            .when(open, |el| {
+                el.children(render_lost_channels_warning(
+                    id,
+                    channels.get_lost_channels(),
+                    cx,
+                ))
+                .child(render_channel_toggles(
+                    id,
+                    &channels.get_processed_channels(),
+                    input_channel_count,
+                    cx,
+                ))
+            }),
+    )
+}
+
+/// Build the dismissible warning naming selected channels the input no longer has, or `None`
+/// when none were lost.
+fn render_lost_channels_warning(
+    id: ToolId,
+    lost: &ChannelSet,
+    cx: &Context<ToolSidebar>,
+) -> Option<Div> {
+    if lost.is_empty() {
+        return None;
+    }
+    Some(
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .py_1()
+            .pl_2()
+            .pr_1()
+            .rounded_md()
+            .bg(theme::SURFACE_DEEP)
+            .text_xs()
+            .text_color(theme::WARNING)
+            .child(
+                div()
+                    .flex_none()
+                    .child(Icon::warning().color(theme::WARNING)),
+            )
+            .child(div().flex_1().min_w_0().child(describe_lost_channels(lost)))
+            .child(
+                Button::new(("tool-dismiss-lost-channels", id.0))
+                    .variant(ButtonVariant::Ghost)
+                    .icon(Icon::x().color(theme::TEXT_MUTED), "Dismiss warning")
+                    .size(px(20.))
+                    .min_w(px(20.))
+                    .min_h(px(20.))
+                    .rounded_sm()
+                    .on_click(cx.listener(move |this, _, _, _| {
+                        let _ = this.sender.send(PipelineCommand::DismissLostChannels(id));
+                    })),
+            ),
+    )
+}
+
+/// Build one toggle per input channel, highlighting the channels the tool processes.
+fn render_channel_toggles(
+    id: ToolId,
+    processed: &ChannelSet,
+    input_channel_count: usize,
+    cx: &Context<ToolSidebar>,
+) -> Div {
+    tool_panel::segmented()
+        .flex_wrap()
+        .children((0..input_channel_count).map(|channel| {
+            Button::new(("tool-channel", channel))
+                .variant(ButtonVariant::Ghost)
+                .compact()
+                .w(px(CHANNEL_TOGGLE_WIDTH))
+                .selected(processed.contains(channel))
+                .label(describe_channel(channel))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    let _ = this
+                        .sender
+                        .send(PipelineCommand::ToggleToolChannel { id, channel });
+                }))
+        }))
+}
+
 /// Build the visual handle used to drag a tool row.
 fn drag_grip() -> impl IntoElement {
     div().flex().gap(px(2.5)).children((0..2).map(|_| {
@@ -689,6 +926,7 @@ mod tests {
                 id: ToolId(id),
                 kind: BackendToolType::Contrast,
                 is_enabled: id != 5,
+                channels: None,
             })
             .collect()
     }

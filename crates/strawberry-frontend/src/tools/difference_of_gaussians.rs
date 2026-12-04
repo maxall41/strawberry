@@ -1,10 +1,7 @@
 use std::sync::{Arc, RwLock};
 use strawberry_types::{CommandSender, ToolId};
 
-use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Window, div,
-    prelude::*,
-};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, MouseDownEvent, Window, div, prelude::*};
 use strawberry_types::{
     DifferenceOfGaussiansMessage, DifferenceOfGaussiansState, PipelineObjectMessage, ToolFrontend,
     ToolState,
@@ -12,8 +9,6 @@ use strawberry_types::{
 
 use crate::{
     gui::{
-        ToggleButton,
-        actions::actions,
         theme,
         value_control::{ValueControl, ValueControlConfig, ValueControlEvent},
     },
@@ -26,8 +21,6 @@ pub struct DifferenceOfGaussiansView {
     small_sigma_control: Option<Entity<ValueControl>>,
     large_sigma_control: Option<Entity<ValueControl>>,
 }
-
-actions!([DifferenceOfGaussiansToggleActivity]);
 
 impl Focusable for DifferenceOfGaussiansView {
     /// Return the focus handle used for keyboard interaction.
@@ -52,21 +45,6 @@ impl DifferenceOfGaussiansView {
         if let Err(error) = self.base.send_to_backend(message) {
             eprintln!("Failed to update Difference of Gaussians: {error}");
         }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &DifferenceOfGaussiansToggleActivity,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
-        let enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-        let _ = self.base.set_enabled(!enabled);
     }
 }
 
@@ -118,13 +96,7 @@ impl FrontendMessageHandler for DifferenceOfGaussiansView {
 impl Render for DifferenceOfGaussiansView {
     /// Build the difference of gaussians view and its interaction handlers.
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
         div()
-            .key_context("DifferenceOfGaussiansView")
             .track_focus(&self.focus_handle(cx))
             .flex()
             .flex_col()
@@ -141,18 +113,6 @@ impl Render for DifferenceOfGaussiansView {
                     this.focus_handle(cx).focus(window, cx);
                 }),
             )
-            .on_action(cx.listener(Self::toggle_activity_action))
-            .child(
-                ToggleButton::new(
-                    "Enabled".to_string(),
-                    enabled,
-                    move |this: &mut Self, _, _, _| {
-                        let _ = this.base.set_enabled(!enabled);
-                    },
-                )
-                .with_keyboard_shortcut("⌘T")
-                .render(cx),
-            )
             .children(self.small_sigma_control.clone())
             .children(self.large_sigma_control.clone())
     }
@@ -164,11 +124,6 @@ impl ToolFrontend for DifferenceOfGaussiansView {
         if !self.base.connect() {
             return;
         }
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            DifferenceOfGaussiansToggleActivity,
-            Some("DifferenceOfGaussiansView"),
-        )]);
         let state = self
             .state
             .read()

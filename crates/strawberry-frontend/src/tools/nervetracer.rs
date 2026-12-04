@@ -1,7 +1,7 @@
 use crate::gui::actions::actions;
 use crate::gui::{Button, ButtonVariant};
 use crate::gui::{theme, tool_panel};
-use strawberry_types::{CommandSender, ToolId};
+use strawberry_types::{CommandSender, ToolId, describe_channel};
 // Implements UI for nerve tracer tool
 
 use std::path::PathBuf;
@@ -13,7 +13,7 @@ use gpui::{
 use rfd::FileDialog;
 use strawberry_backend::nervetracer::io::read_tracings_file;
 
-use crate::gui::{ToggleButton, prompts::ask_annotation_placement};
+use crate::gui::prompts::ask_annotation_placement;
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
 use strawberry_types::{NerveTracerMessage, NerveTracerState, PipelineObjectMessage, ToolState};
 
@@ -190,13 +190,6 @@ impl NerveTracerView {
         }
     }
 
-    /// Send the opposite enabled state to the backend.
-    fn toggle_enabled(&self, current_value: bool, _window: &Window, _cx: &mut Context<Self>) {
-        if let Err(e) = self.base.set_enabled(!current_value) {
-            eprintln!("Failed to send toggle enabled command: {e}");
-        }
-    }
-
     /// Select the channel used for tracing.
     fn select_channel(&self, channel: usize) {
         if let Err(e) = self
@@ -207,22 +200,6 @@ impl NerveTracerView {
         {
             eprintln!("Failed to send select channel command: {e}");
         }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &NerveTracerToggleActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-
-        self.toggle_enabled(current_enabled, window, cx);
     }
 
     /// Handle the keyboard action to commit segments.
@@ -255,25 +232,6 @@ impl NerveTracerView {
     ) {
         self.load_traces(window, cx);
     }
-    // Status component showing enabled/disabled state
-    /// Build the status for the nervetracer view.
-    fn render_status(state: &NerveTracerState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_enabled = state.is_enabled;
-        ToggleButton::new(
-            "Enabled".to_string(),
-            is_enabled,
-            move |this: &mut Self,
-                  _event: &MouseDownEvent,
-                  window: &mut Window,
-                  cx: &mut Context<Self>| {
-                this.toggle_enabled(is_enabled, window, cx);
-            },
-        )
-        .with_keyboard_shortcut("⌘T")
-        .with_no_margin()
-        .render(cx)
-    }
-
     /// Build the channel selector for the nervetracer view.
     fn render_channel_selector(
         state: &NerveTracerState,
@@ -284,7 +242,7 @@ impl NerveTracerView {
                 Button::new(("trace-channel", i))
                     .compact()
                     .selected(i == state.selected_channel)
-                    .label(format!("{}", i.saturating_add(1)))
+                    .label(describe_channel(i))
                     .on_click(cx.listener(move |this, _, _, _| this.select_channel(i)))
             }),
         ))
@@ -435,7 +393,6 @@ impl NerveTracerView {
 }
 
 actions!([
-    NerveTracerToggleActivity,
     NerveTracerCommitSegments,
     NerveTracerSaveTraces,
     NerveTracerLoadTraces
@@ -502,11 +459,9 @@ impl Render for NerveTracerView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_activity_action))
             .on_action(cx.listener(Self::commit_segments_action))
             .on_action(cx.listener(Self::save_traces_action))
             .on_action(cx.listener(Self::load_traces_action))
-            .child(Self::render_status(&state, cx))
             .when(state.shape.c > 1, |el| {
                 el.child(Self::render_channel_selector(&state, cx))
             })
@@ -523,7 +478,6 @@ impl ToolFrontend for NerveTracerView {
         }
 
         cx.bind_keys([
-            KeyBinding::new("cmd-t", NerveTracerToggleActivity, Some("NerveTracerView")),
             KeyBinding::new("cmd-c", NerveTracerCommitSegments, Some("NerveTracerView")),
             KeyBinding::new("cmd-s", NerveTracerSaveTraces, Some("NerveTracerView")),
             KeyBinding::new("cmd-l", NerveTracerLoadTraces, Some("NerveTracerView")),

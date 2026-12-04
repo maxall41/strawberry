@@ -177,6 +177,7 @@ pub enum PipelineObjectMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FeedbackLevel {
     Success,
+    Warning,
     Error,
 }
 
@@ -202,16 +203,13 @@ pub struct PlaneProgress {
 
 #[derive(Debug, Clone)]
 pub enum FrontendMessage {
-    ToolEvent {
-        id: super::ToolId,
-        event: Box<Self>,
-    },
+    ToolEvent { id: super::ToolId, event: Box<Self> },
     UserFeedback(String, FeedbackLevel),
     ReturnOverlays(crate::overlay::OverlayCollection),
     SnapToPosition(f32, f32),
-    /// Sent when a stage starts or reports new progress.
     PipelineProgress(PipelineProgress),
     PipelineFinished,
+    LostChannelsWarning(String),
 }
 
 impl FrontendMessage {
@@ -242,6 +240,11 @@ pub enum PipelineCommand {
         enabled: bool,
     },
     SelectTool(Option<super::ToolId>),
+    ToggleToolChannel {
+        id: super::ToolId,
+        channel: usize,
+    },
+    DismissLostChannels(super::ToolId),
     MoveTool {
         id: super::ToolId,
         before: Option<super::ToolId>,
@@ -271,8 +274,6 @@ pub enum PipelineCommand {
         arrangement: ImageArrangement,
         reply: CommandResult,
     },
-    /// Show the plane at `coordinates` of the output produced by `load_generation`; requests
-    /// made for an earlier load are ignored.
     SelectView {
         coordinates: Coordinates,
         load_generation: u64,

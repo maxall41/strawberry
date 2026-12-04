@@ -25,7 +25,7 @@ use strawberry_types::{
 const MAX_LISTED_GROUP_NAMES: usize = 3;
 
 /// Warn when groups load different numbers of channels, since channel-specific tool settings
-/// then pick different images, or none, in each group.
+/// then pick different images in each group, and groups lacking a selected channel fail.
 fn warn_about_channel_mismatch(groups: &HashMap<String, ImageGroup>) {
     // Ordered so the warning lists channel counts and group names predictably.
     let mut groups_by_channels: BTreeMap<usize, BTreeSet<&str>> = BTreeMap::new();
@@ -864,6 +864,10 @@ impl CliProcessor {
         match message {
             Ok(FrontendMessage::UserFeedback(text, level)) => match level {
                 FeedbackLevel::Error => Err(anyhow!("{text}")),
+                FeedbackLevel::Warning => {
+                    print_warning(text);
+                    Ok(())
+                }
                 FeedbackLevel::Success => {
                     if self.args.verbose {
                         println!("  {} {}", "•".green(), text);

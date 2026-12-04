@@ -1,4 +1,3 @@
-use crate::gui::actions::actions;
 use crate::gui::{Button, ButtonVariant};
 use crate::gui::{theme, tool_panel};
 use num_traits::ToPrimitive;
@@ -8,12 +7,8 @@ use strawberry_types::{CommandSender, ToolId};
 
 use std::sync::{Arc, RwLock};
 
-use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Window, div,
-    prelude::*,
-};
+use gpui::{App, Context, Entity, FocusHandle, Focusable, MouseDownEvent, Window, div, prelude::*};
 
-use crate::gui::ToggleButton;
 use crate::gui::value_control::{ValueControl, ValueControlConfig, ValueControlEvent};
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
 use strawberry_types::{PipelineObjectMessage, ThresholdMessage, ThresholdState, ToolState};
@@ -56,29 +51,6 @@ impl ThresholdView {
         spawn_message_processor(self, window, cx);
     }
 
-    /// Send the opposite enabled state to the backend.
-    fn toggle_enabled(&self, current_value: bool, _window: &Window, _cx: &mut Context<Self>) {
-        if let Err(e) = self.base.set_enabled(!current_value) {
-            eprintln!("Failed to send toggle enabled command: {e}");
-        }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &ThresholdToggleActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-
-        self.toggle_enabled(current_enabled, window, cx);
-    }
-
     /// Send the updated threshold value to the backend.
     fn update_threshold_value(&self, threshold_value: f32) {
         let threshold_value = (threshold_value.clamp(0.0, 1.0) * f32::from(u8::MAX)).round();
@@ -95,24 +67,6 @@ impl ThresholdView {
         {
             eprintln!("Failed to send threshold update: {e}");
         }
-    }
-
-    // Status component showing enabled/disabled state
-    /// Build the status for the threshold view.
-    fn render_status(state: &ThresholdState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_enabled = state.is_enabled;
-        ToggleButton::new(
-            "Enabled".to_string(),
-            is_enabled,
-            move |this: &mut Self,
-                  _event: &MouseDownEvent,
-                  window: &mut Window,
-                  cx: &mut Context<Self>| {
-                this.toggle_enabled(is_enabled, window, cx);
-            },
-        )
-        .with_keyboard_shortcut("⌘T")
-        .render(cx)
     }
 
     /// Build the mode control for the threshold view.
@@ -291,8 +245,6 @@ impl ThresholdView {
     }
 }
 
-actions!([ThresholdToggleActivity]);
-
 impl FrontendMessageHandler for ThresholdView {
     type State = ThresholdState;
 
@@ -351,7 +303,6 @@ impl Render for ThresholdView {
         };
 
         div()
-            .key_context("ThresholdView")
             .track_focus(&self.focus_handle(cx))
             .flex()
             .flex_col()
@@ -372,8 +323,6 @@ impl Render for ThresholdView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_activity_action))
-            .child(Self::render_status(&state, cx))
             .child(self.render_controls_section(&state, cx, window))
             .when(!state.auto_threshold, |this| {
                 this.child(Self::render_presets_section(cx))
@@ -387,13 +336,6 @@ impl ToolFrontend for ThresholdView {
         if !self.base.connect() {
             return;
         }
-
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            ThresholdToggleActivity,
-            Some("ThresholdView"),
-        )]);
-
         // Create and initialize ValueControl component
         let state = self
             .state

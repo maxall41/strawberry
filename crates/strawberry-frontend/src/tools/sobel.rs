@@ -1,11 +1,10 @@
 use crate::gui::Button;
-use crate::gui::actions::actions;
 use crate::gui::theme;
 use std::sync::{Arc, RwLock};
 use strawberry_types::{CommandSender, ToolId};
 
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Window, div,
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, MouseDownEvent, Window, div,
     prelude::*,
 };
 
@@ -44,29 +43,6 @@ impl SobelView {
         spawn_message_processor(self, window, cx);
     }
 
-    /// Send the opposite enabled state to the backend.
-    fn toggle_enabled(&self, current_value: bool, _window: &Window, _cx: &mut Context<Self>) {
-        if let Err(e) = self.base.set_enabled(!current_value) {
-            eprintln!("Failed to send toggle enabled command: {e}");
-        }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &SobelToggleActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-
-        self.toggle_enabled(current_enabled, window, cx);
-    }
-
     /// Toggle thresholding of the Sobel output.
     fn toggle_threshold_enabled(&self, current_value: bool) {
         if let Err(e) = self
@@ -97,23 +73,6 @@ impl SobelView {
         self.update_threshold_value(clamped_threshold);
     }
 
-    /// Build the status for the sobel view.
-    fn render_status(state: &SobelState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_enabled = state.is_enabled;
-        ToggleButton::new(
-            "Enabled".to_string(),
-            is_enabled,
-            move |this: &mut Self,
-                  _event: &MouseDownEvent,
-                  window: &mut Window,
-                  cx: &mut Context<Self>| {
-                this.toggle_enabled(is_enabled, window, cx);
-            },
-        )
-        .with_keyboard_shortcut("⌘T")
-        .render(cx)
-    }
-
     /// Build the threshold toggle for the sobel view.
     fn render_threshold_toggle(state: &SobelState, cx: &Context<Self>) -> impl IntoElement + use<> {
         let threshold_enabled = state.use_threshold;
@@ -127,24 +86,8 @@ impl SobelView {
                 this.toggle_threshold_enabled(threshold_enabled);
             },
         )
+        .with_no_margin()
         .render(cx)
-    }
-
-    /// Build the threshold control for the sobel view.
-    fn render_threshold_control(
-        &self,
-        state: &SobelState,
-        _cx: &mut Context<Self>,
-        _window: &Window,
-    ) -> impl IntoElement + use<> {
-        if state.use_threshold {
-            div().child(self.threshold_control.clone().map_or_else(
-                || div().into_any_element(),
-                gpui::IntoElement::into_any_element,
-            ))
-        } else {
-            div()
-        }
     }
 
     /// Build the preset button for the sobel view.
@@ -168,58 +111,53 @@ impl SobelView {
         ))
     }
 
-    /// Build the presets section for the sobel view.
-    fn render_presets_section(state: &SobelState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        if state.use_threshold {
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(div().font_weight(gpui::FontWeight::BOLD).child("Presets:"))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(Self::render_preset_button("Low (0.1)".to_string(), 0.1, cx))
-                        .child(Self::render_preset_button(
-                            "Medium (0.3)".to_string(),
-                            0.3,
-                            cx,
-                        ))
-                        .child(Self::render_preset_button(
-                            "High (0.5)".to_string(),
-                            0.5,
-                            cx,
-                        ))
-                        .child(Self::render_preset_button(
-                            "Very High (0.7)".to_string(),
-                            0.7,
-                            cx,
-                        )),
-                )
-        } else {
-            div()
-        }
+    /// Build the threshold preset buttons for the sobel view.
+    fn render_presets_section(cx: &Context<Self>) -> impl IntoElement + use<> {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(div().font_weight(FontWeight::BOLD).child("Presets:"))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(Self::render_preset_button("Low (0.1)".to_string(), 0.1, cx))
+                    .child(Self::render_preset_button(
+                        "Medium (0.3)".to_string(),
+                        0.3,
+                        cx,
+                    ))
+                    .child(Self::render_preset_button(
+                        "High (0.5)".to_string(),
+                        0.5,
+                        cx,
+                    ))
+                    .child(Self::render_preset_button(
+                        "Very High (0.7)".to_string(),
+                        0.7,
+                        cx,
+                    )),
+            )
     }
 
-    /// Build the controls section for the sobel view.
+    /// Build the threshold toggle and, while thresholding is on, the threshold value control.
     fn render_controls_section(
         &self,
         state: &SobelState,
-        cx: &mut Context<Self>,
-        window: &Window,
+        cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         div()
             .flex()
             .flex_col()
             .gap_3()
             .child(Self::render_threshold_toggle(state, cx))
-            .child(self.render_threshold_control(state, cx, window))
+            .when(state.use_threshold, |el| {
+                el.children(self.threshold_control.clone())
+            })
     }
 }
-
-actions!([SobelToggleActivity]);
 
 impl FrontendMessageHandler for SobelView {
     type State = SobelState;
@@ -260,7 +198,7 @@ impl FrontendMessageHandler for SobelView {
 
 impl Render for SobelView {
     /// Build the sobel view and its interaction handlers.
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let state = match self.state.read() {
             Ok(state) => state.clone(),
             Err(e) => {
@@ -279,7 +217,6 @@ impl Render for SobelView {
         };
 
         div()
-            .key_context("SobelView")
             .track_focus(&self.focus_handle(cx))
             .flex()
             .flex_col()
@@ -300,10 +237,10 @@ impl Render for SobelView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_activity_action))
-            .child(Self::render_status(&state, cx))
-            .child(self.render_controls_section(&state, cx, window))
-            .child(Self::render_presets_section(&state, cx))
+            .child(self.render_controls_section(&state, cx))
+            .when(state.use_threshold, |el| {
+                el.child(Self::render_presets_section(cx))
+            })
     }
 }
 
@@ -313,13 +250,6 @@ impl ToolFrontend for SobelView {
         if !self.base.connect() {
             return;
         }
-
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            SobelToggleActivity,
-            Some("SobelView"),
-        )]);
-
         // Create and initialize ValueControl component
         let state = self
             .state

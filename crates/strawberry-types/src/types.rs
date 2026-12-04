@@ -1,7 +1,7 @@
 use core::fmt;
 use std::collections::HashMap;
 
-use crate::Position;
+use crate::{ChannelCaching, ChannelHandling, Position, ToolChannels};
 
 /// Coalesces processing requests at the earliest requested tool index.
 #[derive(Default)]
@@ -41,11 +41,88 @@ pub enum BackendToolType {
     NerveTracer,
 }
 
+impl BackendToolType {
+    /// Return the name the interface shows for this kind, such as "Gaussian Blur".
+    #[must_use]
+    pub const fn get_label(&self) -> &'static str {
+        match self {
+            Self::AutomaticSegmentation => "Automatic Segmentation",
+            Self::Compositor => "Compositor",
+            Self::Counter => "Counter",
+            Self::Contrast => "Contrast",
+            Self::DifferenceOfGaussians => "Difference of Gaussians",
+            Self::GaussianBlur => "Gaussian Blur",
+            Self::Grayscale => "Grayscale",
+            Self::LocalMaxima => "Local Maxima",
+            Self::Morphology => "Morphology",
+            Self::ObjectSizeFilter => "Object Size Filter",
+            Self::RollingBall => "Rolling Ball",
+            Self::Sobel => "Sobel",
+            Self::Threshold => "Threshold",
+            Self::Watershed => "Watershed",
+            Self::Decomposer => "Decomposer",
+            Self::NerveTracer => "Nerve Tracer",
+        }
+    }
+
+    /// Return whether this kind takes a channel selection and, if it does, how it caches.
+    ///
+    /// The Compositor, Decomposer, Nerve Tracer and Automatic Segmentation index channels
+    /// themselves, so they receive the whole input. The Counter merges detections across its
+    /// channels, so it caches them together. The other tools process each plane on its own, so
+    /// they cache each channel separately.
+    #[must_use]
+    pub const fn get_channel_handling(&self) -> ChannelHandling {
+        match self {
+            Self::AutomaticSegmentation
+            | Self::Compositor
+            | Self::Decomposer
+            | Self::NerveTracer => ChannelHandling::WholeInput,
+            Self::Counter => ChannelHandling::Selected(ChannelCaching::Together),
+            Self::Contrast
+            | Self::DifferenceOfGaussians
+            | Self::GaussianBlur
+            | Self::Grayscale
+            | Self::LocalMaxima
+            | Self::Morphology
+            | Self::ObjectSizeFilter
+            | Self::RollingBall
+            | Self::Sobel
+            | Self::Threshold
+            | Self::Watershed => ChannelHandling::Selected(ChannelCaching::Separately),
+        }
+    }
+}
+
 impl fmt::Display for BackendToolType {
     /// Format the tool kind using its variant name.
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         write!(f, "{self:?}")
     }
+}
+
+/// Return the names the interface shows for a stack of tools in order: each kind's label,
+/// numbered when the kind appears more than once, such as "Gaussian Blur 2".
+#[must_use]
+pub fn get_tool_instance_labels(kinds: &[BackendToolType]) -> Vec<String> {
+    let mut totals: HashMap<&BackendToolType, usize> = HashMap::new();
+    for kind in kinds {
+        let total = totals.entry(kind).or_default();
+        *total = total.saturating_add(1);
+    }
+    let mut ordinals: HashMap<&BackendToolType, usize> = HashMap::new();
+    kinds
+        .iter()
+        .map(|kind| {
+            let ordinal = ordinals.entry(kind).or_default();
+            *ordinal = ordinal.saturating_add(1);
+            if totals.get(kind).is_some_and(|&total| total > 1) {
+                format!("{} {ordinal}", kind.get_label())
+            } else {
+                kind.get_label().to_owned()
+            }
+        })
+        .collect()
 }
 
 /// Stable identity within a pipeline session. Runtime IDs are never persisted.
@@ -57,6 +134,8 @@ pub struct ToolSummary {
     pub id: ToolId,
     pub kind: BackendToolType,
     pub is_enabled: bool,
+    /// The tool's channel selection, or `None` for kinds that receive the whole input.
+    pub channels: Option<ToolChannels>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

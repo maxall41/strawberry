@@ -20,7 +20,7 @@ use strawberry_types::{
     AnnotationKind, AutomaticSegmentationMessage, AutomaticSegmentationState, BrushRadius,
     CLASS_PALETTE, ClassId, DatasetImportMode, DatasetOperation, MAX_CLASSES,
     PipelineObjectMessage, RgbColor, SegmentationClass, SegmentationOutputMode, StrokeId,
-    ToolFrontend, ToolState,
+    ToolFrontend, ToolState, describe_channel,
 };
 use strawberry_types::{CommandSender, ToolId};
 
@@ -1446,7 +1446,6 @@ impl Render for AutomaticSegmentationView {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        let enabled = s.is_enabled;
         let importing = s
             .dataset_operation
             .is_some_and(DatasetOperation::is_importing);
@@ -1468,19 +1467,6 @@ impl Render for AutomaticSegmentationView {
         }
         let mut panel = tool_panel::panel()
             .track_focus(&self.base.focus_handle)
-            .child(
-                ToggleButton::new(
-                    "Enabled".into(),
-                    enabled,
-                    move |this: &mut Self, _, _, _| {
-                        if let Err(error) = this.base.set_enabled(!enabled) {
-                            eprintln!("{error}");
-                        }
-                    },
-                )
-                .with_no_margin()
-                .render(cx),
-            )
             .child(modes);
         if s.channel_count > 1 {
             panel = panel.child(
@@ -1492,7 +1478,7 @@ impl Render for AutomaticSegmentationView {
                         .children((0..s.channel_count).map(|i| {
                             Self::button(
                                 ("segmentation-channel", i),
-                                format!("{}", i.saturating_add(1)),
+                                describe_channel(i),
                                 AutomaticSegmentationMessage::SelectChannel(i),
                                 cx,
                             )

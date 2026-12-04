@@ -1,19 +1,15 @@
-use crate::gui::actions::{ToggleChannel, actions, create_channel_shortcuts};
 use crate::gui::theme;
-use strawberry_types::{CommandSender, ToolId};
+use strawberry_types::{CommandSender, ToolId, describe_channel};
 // Implements UI for Decomposer tool
 
 use std::sync::{Arc, RwLock};
 
-use gpui::{
-    App, Context, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Window, div, prelude::*,
-};
+use gpui::{App, Context, FocusHandle, Focusable, MouseDownEvent, Window, div, prelude::*};
 
 use crate::gui::ToggleButton;
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
 use strawberry_types::{DecomposerMessage, DecomposerState, PipelineObjectMessage, ToolState};
 
-use strawberry_processing::decomposer::GpuDecomposer;
 use strawberry_types::ToolFrontend;
 
 pub struct DecomposerView {
@@ -64,64 +60,6 @@ impl DecomposerView {
         }
     }
 
-    /// Send the opposite enabled state to the backend.
-    fn toggle_enabled(&self, current_value: bool, _window: &mut Window, _cx: &mut Context<Self>) {
-        if let Err(e) = self.base.set_enabled(!current_value) {
-            eprintln!("Failed to send toggle enabled command: {e}");
-        }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &DecomposerToggleActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-
-        self.toggle_enabled(current_enabled, window, cx);
-    }
-
-    /// Handle the keyboard action toggling a channel by its position in the current state.
-    fn toggle_channel_action(
-        &mut self,
-        action: &ToggleChannel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(&current_value) = state.enabled_channels.get(action.index) {
-            drop(state);
-            self.toggle_channel(current_value, action.index, window, cx);
-        }
-    }
-
-    // Status component showing enabled/disabled state
-    /// Build the status for the decomposer view.
-    fn render_status(state: &DecomposerState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_enabled = state.is_enabled;
-        ToggleButton::new(
-            "Enabled".to_string(),
-            is_enabled,
-            move |this: &mut Self,
-                  _event: &MouseDownEvent,
-                  window: &mut Window,
-                  cx: &mut Context<Self>| {
-                this.toggle_enabled(is_enabled, window, cx);
-            },
-        )
-        .with_keyboard_shortcut("⌘T")
-        .render(cx)
-    }
-
     // Individual channel item component
     /// Build the channel item for the decomposer view.
     fn render_channel_item(
@@ -130,7 +68,7 @@ impl DecomposerView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         ToggleButton::new(
-            format!("Channel {}", index.saturating_add(1)),
+            describe_channel(index),
             is_enabled,
             move |this: &mut Self,
                   _event: &MouseDownEvent,
@@ -140,7 +78,6 @@ impl DecomposerView {
             },
         )
         .with_text("On".to_string(), "Off".to_string())
-        .with_keyboard_shortcut(&format!("⌘{}", index.saturating_add(1)))
         .with_no_margin()
         .render(cx)
     }
@@ -169,8 +106,6 @@ impl DecomposerView {
             )
     }
 }
-
-actions!([DecomposerToggleActivity,]);
 
 impl FrontendMessageHandler for DecomposerView {
     type State = DecomposerState;
@@ -220,7 +155,6 @@ impl Render for DecomposerView {
         };
 
         div()
-            .key_context("DecomposerView")
             .track_focus(&self.focus_handle(cx))
             .flex()
             .flex_col()
@@ -241,9 +175,6 @@ impl Render for DecomposerView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_activity_action))
-            .on_action(cx.listener(Self::toggle_channel_action))
-            .child(Self::render_status(&state, cx))
             .child(Self::render_channels_section(&state, cx))
     }
 }
@@ -254,17 +185,6 @@ impl ToolFrontend for DecomposerView {
         if !self.base.connect() {
             return;
         }
-
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            DecomposerToggleActivity,
-            Some("DecomposerView"),
-        )]);
-        cx.bind_keys(create_channel_shortcuts(
-            GpuDecomposer::CHANNEL_COUNT,
-            "DecomposerView",
-        ));
-
         self.process_messages(window, cx);
     }
 }

@@ -1,12 +1,11 @@
-use crate::gui::actions::{ToggleChannel, actions, create_channel_shortcuts};
 use crate::gui::theme;
-use strawberry_types::{CommandSender, ToolId};
+use strawberry_types::{CommandSender, ToolId, describe_channel};
 // Implements UI for compositor tool
 
 use std::sync::{Arc, RwLock};
 
 use gpui::{
-    App, Context, FocusHandle, Focusable, KeyBinding, MouseDownEvent, Window, div, prelude::*,
+    App, Context, FocusHandle, Focusable, FontWeight, MouseDownEvent, Window, div, prelude::*,
 };
 
 use crate::gui::ToggleButton;
@@ -63,67 +62,6 @@ impl CompositorView {
         }
     }
 
-    /// Send the opposite enabled state to the backend.
-    fn toggle_enabled(&self, current_value: bool, _window: &mut Window, _cx: &mut Context<Self>) {
-        if let Err(e) = self.base.set_enabled(!current_value) {
-            eprintln!("Failed to send toggle enabled command: {e}");
-        }
-    }
-
-    /// Handle the keyboard action to toggle activity.
-    fn toggle_activity_action(
-        &mut self,
-        _: &CompositorToggleActivity,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let current_enabled = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_enabled;
-
-        self.toggle_enabled(current_enabled, window, cx);
-    }
-
-    /// Handle the keyboard action toggling a channel by its position, ignoring channels the
-    /// current image lacks.
-    fn toggle_channel_action(
-        &mut self,
-        action: &ToggleChannel,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let state = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if action.index < state.channel_count
-            && let Some(&current_value) = state.enabled_channels.get(action.index)
-        {
-            drop(state);
-            self.toggle_channel(current_value, action.index, window, cx);
-        }
-    }
-
-    // Status component showing enabled/disabled state
-    /// Build the status for the compositor view.
-    fn render_status(state: &CompositorState, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let is_enabled = state.is_enabled;
-        ToggleButton::new(
-            "Enabled".to_string(),
-            is_enabled,
-            move |this: &mut Self,
-                  _event: &MouseDownEvent,
-                  window: &mut Window,
-                  cx: &mut Context<Self>| {
-                this.toggle_enabled(is_enabled, window, cx);
-            },
-        )
-        .with_keyboard_shortcut("⌘T")
-        .render(cx)
-    }
-
     // Individual channel item component
     /// Build the channel item for the compositor view.
     fn render_channel_item(
@@ -132,7 +70,7 @@ impl CompositorView {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         ToggleButton::new(
-            format!("Channel {}", index.saturating_add(1)),
+            describe_channel(index),
             is_enabled,
             move |this: &mut Self,
                   _event: &MouseDownEvent,
@@ -142,7 +80,6 @@ impl CompositorView {
             },
         )
         .with_text("On".to_string(), "Off".to_string())
-        .with_keyboard_shortcut(&format!("⌘{}", index.saturating_add(1)))
         .with_no_margin()
         .render(cx)
     }
@@ -157,7 +94,7 @@ impl CompositorView {
             .flex()
             .flex_col()
             .gap_2()
-            .child(div().font_weight(gpui::FontWeight::BOLD).child("Channels:"))
+            .child(div().font_weight(FontWeight::BOLD).child("Composite:"))
             .child(
                 div().flex().flex_col().gap_1().children(
                     state
@@ -175,8 +112,6 @@ impl CompositorView {
             )
     }
 }
-
-actions!([CompositorToggleActivity,]);
 
 impl FrontendMessageHandler for CompositorView {
     type State = CompositorState;
@@ -226,7 +161,6 @@ impl Render for CompositorView {
         };
 
         div()
-            .key_context("CompositorView")
             .track_focus(&self.focus_handle(cx))
             .flex()
             .flex_col()
@@ -247,9 +181,6 @@ impl Render for CompositorView {
                     },
                 )
             })
-            .on_action(cx.listener(Self::toggle_activity_action))
-            .on_action(cx.listener(Self::toggle_channel_action))
-            .child(Self::render_status(&state, cx))
             .child(Self::render_channels_section(&state, cx))
     }
 }
@@ -260,14 +191,6 @@ impl ToolFrontend for CompositorView {
         if !self.base.connect() {
             return;
         }
-
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            CompositorToggleActivity,
-            Some("CompositorView"),
-        )]);
-        cx.bind_keys(create_channel_shortcuts(9, "CompositorView"));
-
         self.process_messages(window, cx);
     }
 }

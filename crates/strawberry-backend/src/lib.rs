@@ -20,9 +20,10 @@ use strawberry_processing::{
 use strawberry_types::{
     CommandSender, Coordinates, Dimension, ExportScope, FrontendMessage, ImageArrangement,
     ImageCollection, OutputFrame, PendingProcessing, PipelineCommand, PipelineProgress, ToolId,
-    ToolInput, overlay,
+    ToolInput, describe_lost_channels, overlay,
 };
 
+use stage::{CacheLookup, PassProgress};
 use tools::{ToolManager, manager::ToolInstance};
 use utils::file_io::ImageArchiveWriter;
 
@@ -30,6 +31,7 @@ pub mod counter;
 pub mod hyperstack;
 pub mod nervetracer;
 mod segmentation;
+mod stage;
 pub mod tools;
 mod utils;
 
@@ -118,25 +120,39 @@ impl Pipeline {
     }
 
     /// Restore the valid upstream results and return the first stage to visit with its input.
-    fn resume_from_cached_prefix(&mut self, start_index: usize) -> (usize, ImageCollection) {
+    ///
+    /// # Errors
+    /// Returns an error naming the stage whose channel selection its input cannot satisfy.
+    fn resume_from_cached_prefix(
+        &mut self,
+        start_index: usize,
+    ) -> anyhow::Result<(usize, ImageCollection)> {
+        let policy = self.tool_manager.channel_loss;
+        let labels = self.tool_manager.get_tool_labels();
         let mut images = self.input_images.clone();
-        for (i, tool) in self
+        for (index, (tool, label)) in self
             .tool_manager
             .tools
             .values_mut()
+            .zip(&labels)
             .take(start_index)
             .enumerate()
         {
-            if !tool.is_enabled() {
-                tool.reconcile_bypassed_input(&images);
+            let Some(input) = tool
+                .prepare_stage_input(&images, policy)
+                .with_context(|| label.clone())?
+            else {
                 continue;
-            }
-            let Some(output) = tool.valid_cached_output(&images) else {
-                return (i, images);
             };
-            images = output;
+            match tool
+                .look_up_cached_stage(input, &images)
+                .with_context(|| label.clone())?
+            {
+                CacheLookup::Hit(output) => images = output,
+                CacheLookup::Miss { .. } => return Ok((index, images)),
+            }
         }
-        (start_index, images)
+        Ok((start_index, images))
     }
 
     /// Process the pipeline from the requested index, reusing results with matching inputs.
@@ -155,7 +171,8 @@ impl Pipeline {
         }
 
         let now = Instant::now();
-        let (earliest_processing_index, mut images) = self.resume_from_cached_prefix(start_index);
+        let (earliest_processing_index, mut images) =
+            self.resume_from_cached_prefix(start_index)?;
         let elapsed = now.elapsed();
         println!("Catching up on cache: {elapsed:.2?}");
 
@@ -164,56 +181,49 @@ impl Pipeline {
             .tools
             .values()
             .skip(earliest_processing_index)
-            .filter(|tool| tool.is_enabled())
+            .filter(|tool| tool.is_active_stage())
             .count();
+        let mut progress = PassProgress::new(self.output_sender.clone(), total_stages);
+        let policy = self.tool_manager.channel_loss;
+        let labels = self.tool_manager.get_tool_labels();
         let mut next_stage = 0_usize;
-        for tool in self
+        for (tool, label) in self
             .tool_manager
             .tools
             .values_mut()
+            .zip(&labels)
             .skip(earliest_processing_index)
         {
-            if !tool.is_enabled() {
-                tool.reconcile_bypassed_input(&images);
+            let counted = tool.is_active_stage();
+            let Some(input) = tool
+                .prepare_stage_input(&images, policy)
+                .with_context(|| label.clone())?
+            else {
+                if counted {
+                    progress.uncount_bypassed_stage();
+                }
                 continue;
-            }
+            };
             let stage = next_stage;
             next_stage = next_stage.saturating_add(1);
 
-            if let Some(output) = tool.valid_cached_output(&images) {
-                images = output;
-                tool.refresh_after_cache_hit();
-                continue;
-            }
-
-            tool.invalidate_cache();
-            let input = images.clone();
-            let name = format!("{:?}", tool.iam());
-            let output_sender = self.output_sender.clone();
-            let publish_progress = move |planes| {
-                let _ = output_sender.send(FrontendMessage::PipelineProgress(PipelineProgress {
-                    stage,
-                    total: total_stages,
-                    name: name.clone(),
-                    planes,
-                }));
+            let (merge_target, work) = match tool
+                .look_up_cached_stage(input, &images)
+                .with_context(|| label.clone())?
+            {
+                CacheLookup::Hit(output) => {
+                    images = output;
+                    tool.refresh_after_cache_hit();
+                    continue;
+                }
+                CacheLookup::Miss { merge_target, work } => (merge_target, work),
             };
-            publish_progress(None);
-            let result = tool
-                .process(
-                    &mut images,
-                    Box::new(move |planes| publish_progress(Some(planes))),
-                )
-                .await;
-            tool.acknowledge_processed_state();
-            let result = result
-                .with_context(|| format!("{:?} processing failed", tool.iam()))
-                .and_then(|()| {
-                    self.gpu
-                        .ensure_device_availability("Complete pipeline stage")
-                });
-            result?;
-            tool.set_cached_output(&input, images.clone());
+
+            let report = progress.start_stage(stage, label);
+            images = tool
+                .process_missed_stage(work, merge_target, report, &self.gpu)
+                .await
+                .with_context(|| label.clone())?;
         }
 
         self.ensure_no_stage_gpu_errors("Publish pipeline output")?;
@@ -423,6 +433,16 @@ impl Pipeline {
                         self.gesture_owner = None;
                     }
                 }
+                PipelineCommand::ToggleToolChannel { id, channel } => {
+                    match self.tool_manager.toggle_channel(id, channel) {
+                        Ok(Some(index)) => pending_processing_from.request_processing(index),
+                        Ok(None) => {}
+                        Err(error) => self.report_error("Channel selection failed", &error),
+                    }
+                }
+                PipelineCommand::DismissLostChannels(id) => {
+                    self.tool_manager.dismiss_lost_channels(id);
+                }
                 PipelineCommand::SetEnabled { id, enabled } => {
                     if let Some(tool) = self.tool_manager.tools.get_mut(&id) {
                         tool.set_enabled(enabled);
@@ -588,6 +608,7 @@ impl Pipeline {
             tool.cancel_interaction();
             tool.invalidate_cache();
             tool.replace_input(images.get_shape());
+            tool.reset_input_channel_count();
         }
         self.gesture_owner = None;
         self.set_view(Coordinates::default());
@@ -670,10 +691,12 @@ impl Pipeline {
             .tool_manager
             .tools
             .values()
-            .find(|tool| tool.is_enabled() && tool.has_pending_overlay())
-            .map(|tool| format!("{:?}", tool.iam()));
+            .position(|tool| tool.is_enabled() && tool.has_pending_overlay());
         match pending {
-            Some(name) if !self.overlay_activity_shown => {
+            Some(index) if !self.overlay_activity_shown => {
+                let Some(name) = self.tool_manager.get_tool_labels().into_iter().nth(index) else {
+                    return;
+                };
                 self.overlay_activity_shown = true;
                 let _ =
                     self.output_sender
@@ -694,7 +717,31 @@ impl Pipeline {
             .output_sender
             .send(FrontendMessage::ReturnOverlays(self.collect_overlays()));
     }
-    /// Publish tool events, watched state changes, and updated overlays.
+    /// Warn once about every selected channel that left its tool's input since the last
+    /// warning, naming the tool as the sidebar does when only one lost channels.
+    fn publish_lost_channels_warning(&mut self) {
+        let labels = self.tool_manager.get_tool_labels();
+        let losses: Vec<_> = self
+            .tool_manager
+            .tools
+            .values_mut()
+            .zip(labels)
+            .map(|(tool, label)| (label, tool.take_newly_lost_channels()))
+            .filter(|(_, lost)| !lost.is_empty())
+            .collect();
+        let text = match losses.as_slice() {
+            [] => return,
+            [(label, lost)] => format!("{label}: {}", describe_lost_channels(lost)),
+            _ => format!(
+                "Selected channels are no longer in the input of {} tools",
+                losses.len()
+            ),
+        };
+        let _ = self
+            .output_sender
+            .send(FrontendMessage::LostChannelsWarning(text));
+    }
+    /// Publish tool events, lost-channel warnings, watched state changes, and updated overlays.
     fn publish_events(&mut self) {
         for (id, tool) in &mut self.tool_manager.tools {
             self.overlays_dirty |= tool.take_overlay_changes();
@@ -710,6 +757,7 @@ impl Pipeline {
                 });
             }
         }
+        self.publish_lost_channels_warning();
         self.overlays_dirty |= self.tool_manager.publish();
         if mem::take(&mut self.overlays_dirty) {
             self.publish_overlays();

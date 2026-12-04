@@ -7,9 +7,17 @@ use std::{
     io::{Read, Write},
     path::Path,
 };
-use strawberry_types::{BackendToolType, ToolAssets, ToolState};
+use strawberry_types::{BackendToolType, ChannelSet, ToolAssets, ToolState};
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 const VERSION: u32 = 1;
+
+/// One tool's entry in a pipeline archive.
+pub struct SavedTool {
+    pub state: ToolState,
+    pub assets: ToolAssets,
+    /// The selected channels, or `None` for every channel or a kind without a selection.
+    pub channels: Option<ChannelSet>,
+}
 
 #[derive(Serialize)]
 struct SavedConfig<'a> {
@@ -20,6 +28,8 @@ struct SavedConfig<'a> {
 struct SavedEntry<'a> {
     state: &'a ToolState,
     assets: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    channels: Option<&'a ChannelSet>,
 }
 #[derive(Deserialize)]
 struct ArchiveConfig {
@@ -31,10 +41,13 @@ struct ArchiveEntry {
     state: Value,
     #[serde(default)]
     assets: Vec<String>,
+    #[serde(default)]
+    channels: Option<ChannelSet>,
 }
 pub struct LoadedEntry {
     pub state: Value,
     pub assets: ToolAssets,
+    pub channels: Option<ChannelSet>,
 }
 impl LoadedEntry {
     /// Identify the tool kind from the serialized state tag.
@@ -75,15 +88,16 @@ fn valid_asset(name: &str) -> Result<()> {
     );
     Ok(())
 }
-/// Write ordered tool settings and assets to a versioned pipeline archive.
-pub fn save(path: &Path, entries: &[(ToolState, ToolAssets)]) -> Result<()> {
+/// Write ordered tool settings, assets, and channel selections to a versioned pipeline archive.
+pub fn save(path: &Path, entries: &[SavedTool]) -> Result<()> {
     let config = SavedConfig {
         version: VERSION,
         tools: entries
             .iter()
-            .map(|(state, assets)| SavedEntry {
-                state,
-                assets: assets.keys().map(String::as_str).collect(),
+            .map(|entry| SavedEntry {
+                state: &entry.state,
+                assets: entry.assets.keys().map(String::as_str).collect(),
+                channels: entry.channels.as_ref(),
             })
             .collect(),
     };
@@ -96,8 +110,8 @@ pub fn save(path: &Path, entries: &[(ToolState, ToolAssets)]) -> Result<()> {
         let mut archive = ZipWriter::new(file);
         archive.start_file("pipeline.toml", options)?;
         archive.write_all(config.as_bytes())?;
-        for (index, (_, assets)) in entries.iter().enumerate() {
-            for (name, bytes) in assets {
+        for (index, entry) in entries.iter().enumerate() {
+            for (name, bytes) in &entry.assets {
                 valid_asset(name)?;
                 archive.start_file(format!("tools/{index}/{name}"), options)?;
                 archive.write_all(bytes)?;
@@ -148,6 +162,7 @@ pub fn load(path: &Path) -> Result<Vec<LoadedEntry>> {
             Ok(LoadedEntry {
                 state: entry.state,
                 assets,
+                channels: entry.channels,
             })
         })
         .collect()

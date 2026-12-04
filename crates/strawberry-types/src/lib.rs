@@ -1,3 +1,4 @@
+pub mod channels;
 pub mod color;
 pub mod consts;
 pub mod images;
@@ -8,6 +9,7 @@ pub mod traits;
 pub mod types;
 
 // Re-export everything for convenience
+pub use channels::*;
 pub use color::*;
 pub use consts::*;
 pub use images::*;
