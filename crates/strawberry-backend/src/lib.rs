@@ -2,6 +2,7 @@
 #![recursion_limit = "256"]
 
 use std::{
+    collections::HashMap,
     mem,
     path::{Path, PathBuf},
     sync::Arc,
@@ -18,15 +19,18 @@ use strawberry_processing::{
 
 // Import all types from strawberry-types
 use strawberry_types::{
-    CommandSender, Coordinates, Dimension, ExportScope, FrontendMessage, ImageArrangement,
-    ImageCollection, OutputFrame, PendingProcessing, PipelineCommand, PipelineProgress, ToolId,
-    ToolInput, describe_lost_channels, overlay,
+    AnnotationExports, AnnotationGrid, AnnotationLayerId, AnnotationView, CanvasTarget,
+    CommandSender, Coordinates, Dimension, ExportScope, FrontendMessage, ImageAnnotations,
+    ImageArrangement, ImageCollection, OutputFrame, PendingProcessing, PipelineCommand,
+    PipelineData, PipelineProgress, Position, Shape, StageImages, ToolId, ToolInput,
+    describe_lost_channels, overlay,
 };
 
 use stage::{CacheLookup, PassProgress};
 use tools::{ToolManager, manager::ToolInstance};
 use utils::file_io::ImageArchiveWriter;
 
+mod annotations;
 pub mod counter;
 pub mod hyperstack;
 pub mod nervetracer;
@@ -55,7 +59,8 @@ pub struct Pipeline {
     /// Whether the frontend was told a tool is computing an overlay in the background.
     overlay_activity_shown: bool,
     /// Output of the last successful run
-    last_output: ImageCollection,
+    last_output: PipelineData,
+    output_revision: u64,
     /// Plane shown in the viewer; interactive tools edit its position
     view: Coordinates,
     /// The canvas may retain an older successful frame after a failed run.
@@ -66,6 +71,45 @@ pub struct Pipeline {
     colorspace_converter: GpuColorspaceConverter,
     /// Composites the channels at the displayed position for `ExportScope::CompositeView`.
     fallback_compositor: GpuCompositor,
+}
+
+struct StageGeometry {
+    grid: AnnotationGrid,
+    shape: Shape,
+}
+
+struct ProcessingPass {
+    data: PipelineData,
+    authoring_inputs: HashMap<ToolId, StageGeometry>,
+}
+
+impl ProcessingPass {
+    /// Apply the annotation operation once after resolving this stage's pixel result.
+    fn finish_stage(
+        &mut self,
+        id: ToolId,
+        tool: &ToolInstance,
+        output: Option<StageImages>,
+    ) -> anyhow::Result<()> {
+        let input = self.data.images.get_shape();
+        self.authoring_inputs.insert(
+            id,
+            StageGeometry {
+                grid: self.data.grid,
+                shape: input,
+            },
+        );
+        let derived = if let Some(output) = output {
+            self.data.images = output.images;
+            output.derived
+        } else {
+            ImageAnnotations::default()
+        };
+        if tool.is_enabled() {
+            tool.process_annotations(&mut self.data, id, input, &derived);
+        }
+        self.data.validate_annotations()
+    }
 }
 
 impl Pipeline {
@@ -95,7 +139,8 @@ impl Pipeline {
             gesture_owner: None,
             overlays_dirty: true,
             overlay_activity_shown: false,
-            last_output: ImageCollection::default(),
+            last_output: PipelineData::default(),
+            output_revision: 0,
             view: Coordinates::default(),
             output_is_current: false,
             gpu: gpu_image_processor.clone(),
@@ -119,128 +164,158 @@ impl Pipeline {
         collection
     }
 
-    /// Restore the valid upstream results and return the first stage to visit with its input.
+    /// Restore the valid upstream results, replaying annotation operations from the native grid.
     ///
     /// # Errors
-    /// Returns an error naming the stage whose channel selection its input cannot satisfy.
+    /// Returns an error when a stage rejects its input or produces invalid annotations.
     fn resume_from_cached_prefix(
         &mut self,
         start_index: usize,
-    ) -> anyhow::Result<(usize, ImageCollection)> {
+        pass: &mut ProcessingPass,
+    ) -> anyhow::Result<usize> {
         let policy = self.tool_manager.channel_loss;
         let labels = self.tool_manager.get_tool_labels();
-        let mut images = self.input_images.clone();
-        for (index, (tool, label)) in self
+        for (index, ((&id, tool), label)) in self
             .tool_manager
             .tools
-            .values_mut()
+            .iter_mut()
             .zip(&labels)
             .take(start_index)
             .enumerate()
         {
-            let Some(input) = tool
-                .prepare_stage_input(&images, policy)
-                .with_context(|| label.clone())?
-            else {
-                continue;
+            let work = tool
+                .prepare_stage_input(&pass.data.images, policy)
+                .with_context(|| label.clone())?;
+            let output = match work {
+                None => None,
+                Some(work) => match tool
+                    .look_up_cached_stage(work, &pass.data.images)
+                    .with_context(|| label.clone())?
+                {
+                    CacheLookup::Hit(output) => Some(output),
+                    CacheLookup::Miss { .. } => return Ok(index),
+                },
             };
-            match tool
-                .look_up_cached_stage(input, &images)
-                .with_context(|| label.clone())?
-            {
-                CacheLookup::Hit(output) => images = output,
-                CacheLookup::Miss { .. } => return Ok((index, images)),
-            }
+            pass.finish_stage(id, tool, output)
+                .with_context(|| label.clone())?;
         }
-        Ok((start_index, images))
+        Ok(start_index)
     }
 
-    /// Process the pipeline from the requested index, reusing results with matching inputs.
-    ///
-    /// Callers must reconcile tool state first and include all resulting processing
-    /// requests when choosing `start_index`.
+    /// Process the ordered stages and publish their image and annotation results together.
     ///
     /// # Errors
-    /// Returns an error if configuration, image processing, file I/O, or communication fails.
+    /// Returns an error if a stage fails or its output cannot be published.
     async fn process_from(&mut self, start_index: usize) -> anyhow::Result<()> {
         self.output_is_current = false;
         let start_time = Instant::now();
-        println!("Got process_from command!");
-        if self.input_images.is_empty() {
-            return Err(anyhow!("No input images provided"));
-        }
+        ensure!(!self.input_images.is_empty(), "No input images provided");
 
-        let now = Instant::now();
-        let (earliest_processing_index, mut images) =
-            self.resume_from_cached_prefix(start_index)?;
-        let elapsed = now.elapsed();
-        println!("Catching up on cache: {elapsed:.2?}");
-
-        let total_stages = self
+        let mut pass = ProcessingPass {
+            data: PipelineData {
+                images: self.input_images.clone(),
+                ..PipelineData::default()
+            },
+            authoring_inputs: HashMap::new(),
+        };
+        let earliest = self.resume_from_cached_prefix(start_index, &mut pass)?;
+        let total = self
             .tool_manager
             .tools
             .values()
-            .skip(earliest_processing_index)
+            .skip(earliest)
             .filter(|tool| tool.is_active_stage())
             .count();
-        let mut progress = PassProgress::new(self.output_sender.clone(), total_stages);
+        let mut progress = PassProgress::new(self.output_sender.clone(), total);
         let policy = self.tool_manager.channel_loss;
         let labels = self.tool_manager.get_tool_labels();
         let mut next_stage = 0_usize;
-        for (tool, label) in self
+        for ((&id, tool), label) in self
             .tool_manager
             .tools
-            .values_mut()
+            .iter_mut()
             .zip(&labels)
-            .skip(earliest_processing_index)
+            .skip(earliest)
         {
             let counted = tool.is_active_stage();
-            let Some(input) = tool
-                .prepare_stage_input(&images, policy)
-                .with_context(|| label.clone())?
-            else {
+            let work = tool
+                .prepare_stage_input(&pass.data.images, policy)
+                .with_context(|| label.clone())?;
+            let output = if let Some(work) = work {
+                let stage = next_stage;
+                next_stage = next_stage.saturating_add(1);
+                Some(
+                    match tool
+                        .look_up_cached_stage(work, &pass.data.images)
+                        .with_context(|| label.clone())?
+                    {
+                        CacheLookup::Hit(output) => {
+                            tool.refresh_after_cache_hit();
+                            output
+                        }
+                        CacheLookup::Miss { merge_target, work } => {
+                            let report = progress.start_stage(stage, label);
+                            tool.process_missed_stage(work, merge_target, report, &self.gpu)
+                                .await
+                                .with_context(|| label.clone())?
+                        }
+                    },
+                )
+            } else {
                 if counted {
                     progress.uncount_bypassed_stage();
                 }
-                continue;
+                None
             };
-            let stage = next_stage;
-            next_stage = next_stage.saturating_add(1);
-
-            let (merge_target, work) = match tool
-                .look_up_cached_stage(input, &images)
-                .with_context(|| label.clone())?
-            {
-                CacheLookup::Hit(output) => {
-                    images = output;
-                    tool.refresh_after_cache_hit();
-                    continue;
-                }
-                CacheLookup::Miss { merge_target, work } => (merge_target, work),
-            };
-
-            let report = progress.start_stage(stage, label);
-            images = tool
-                .process_missed_stage(work, merge_target, report, &self.gpu)
-                .await
+            pass.finish_stage(id, tool, output)
                 .with_context(|| label.clone())?;
         }
 
         self.ensure_no_stage_gpu_errors("Publish pipeline output")?;
-        self.last_output = images;
+        self.commit_pass(pass)?;
+        println!("Pipeline processing took: {:.2?}", start_time.elapsed());
+        Ok(())
+    }
+
+    /// Adopt the final layers and the geometry on which each producer authored them.
+    fn commit_pass(&mut self, pass: ProcessingPass) -> anyhow::Result<()> {
+        let revision = self
+            .output_revision
+            .checked_add(1)
+            .context("Output revision exhausted")?;
+        if self.last_output.grid != pass.data.grid {
+            self.gesture_owner = None;
+            for tool in self.tool_manager.tools.values_mut() {
+                tool.cancel_interaction();
+            }
+        }
+        for (id, tool) in &mut self.tool_manager.tools {
+            if let Some(input) = pass.authoring_inputs.get(id) {
+                let enabled = tool.is_enabled();
+                tool.set_annotation_view(AnnotationView {
+                    input_grid: input.grid,
+                    input_shape: input.shape,
+                    output_grid: pass.data.grid,
+                    enabled,
+                    layer: pass
+                        .data
+                        .annotations
+                        .iter()
+                        .find(|layer| layer.id.producer == *id),
+                    revision,
+                });
+            }
+        }
+        self.last_output = pass.data;
+        self.output_revision = revision;
         self.clamp_view();
         self.output_is_current = true;
-        self.publish_output_frame()?;
-
-        let duration = start_time.elapsed();
-        println!("Pipeline processing took: {duration:?}");
-
-        Ok(())
+        self.publish_output_frame()
     }
 
     /// Keep the view inside the output bounds after tools change its shape, moving tool edits with it.
     fn clamp_view(&mut self) {
-        let shape = self.last_output.get_shape();
+        let shape = self.last_output.images.get_shape();
         let mut view = self.view;
         for dimension in Dimension::ALL {
             let last = shape.get_extent(dimension).saturating_sub(1);
@@ -262,12 +337,13 @@ impl Pipeline {
     /// Return the viewed output plane.
     fn get_displayed_image(&self) -> anyhow::Result<Arc<RgbaImage>> {
         self.last_output
+            .images
             .get_plane(self.view)
             .cloned()
             .ok_or_else(|| {
                 anyhow!(
                     "No output image available for {}",
-                    self.view.describe(self.last_output.get_shape())
+                    self.view.describe(self.last_output.images.get_shape())
                 )
             })
     }
@@ -277,8 +353,21 @@ impl Pipeline {
         self.output_frame_sender.send_replace(Some(OutputFrame {
             load_generation: self.load_generation,
             coordinates: self.view,
-            shape: self.last_output.get_shape(),
+            shape: self.last_output.images.get_shape(),
             image: self.get_displayed_image()?,
+            grid: self.last_output.grid,
+            revision: self.output_revision,
+            annotation_overlays: annotations::render_layers(
+                &self.last_output.annotations,
+                self.view.position(),
+            ),
+            annotation_layers_for_export: self
+                .last_output
+                .annotations
+                .iter()
+                .filter(|layer| layer.can_export(self.view.position()))
+                .map(|layer| layer.id)
+                .collect(),
             is_current: self.output_is_current,
         }));
         Ok(())
@@ -303,6 +392,7 @@ impl Pipeline {
     async fn composite_displayed_position(&self) -> anyhow::Result<Arc<RgbaImage>> {
         let channels: Vec<_> = self
             .last_output
+            .images
             .channels_at(self.view.position())
             .cloned()
             .collect();
@@ -326,7 +416,7 @@ impl Pipeline {
 
     /// Return every output plane, named by its coordinates for export.
     fn get_named_views(&self) -> Vec<(String, Arc<RgbaImage>)> {
-        let shape = self.last_output.get_shape();
+        let shape = self.last_output.images.get_shape();
         shape
             .coordinates()
             .filter_map(|coordinates| {
@@ -339,10 +429,60 @@ impl Pipeline {
                     .collect::<Vec<_>>()
                     .join("_");
                 self.last_output
+                    .images
                     .get_plane(coordinates)
                     .map(|image| (name, image.clone()))
             })
             .collect()
+    }
+
+    /// Export a final layer for the tile and load captured by the file dialog.
+    fn save_annotations(
+        &self,
+        layer: AnnotationLayerId,
+        tile: Position,
+        generation: u64,
+        path: &Path,
+    ) -> anyhow::Result<()> {
+        ensure!(
+            generation == self.load_generation,
+            "The image load changed while choosing the export destination"
+        );
+        ensure!(
+            self.output_is_current,
+            "No current annotation output to save"
+        );
+        let shape = self.last_output.images.get_shape();
+        ensure!(
+            tile.x < shape.x && tile.y < shape.y,
+            "The selected tile is no longer available"
+        );
+        let layer = self
+            .last_output
+            .annotations
+            .iter()
+            .find(|item| item.id == layer)
+            .filter(|item| item.can_export(tile))
+            .context("The selected annotation layer is no longer available for export")?;
+        annotations::export_layer(layer, shape, tile, path)
+    }
+
+    /// Publish watched settings and the annotation export choices on the displayed tile.
+    fn publish_tool_state(&mut self) -> bool {
+        let exports = self.output_frame_sender.borrow().as_ref().map_or_else(
+            AnnotationExports::default,
+            |frame| AnnotationExports {
+                load_generation: frame.load_generation,
+                tile: Position {
+                    x: frame.coordinates.x,
+                    y: frame.coordinates.y,
+                    ..Position::default()
+                },
+                is_current: self.output_is_current,
+                layers: frame.annotation_layers_for_export.clone(),
+            },
+        );
+        self.tool_manager.publish(exports)
     }
 
     /// Convert from internal BGRA representation to external file format and write, per `ExportScope` reqs.
@@ -470,11 +610,11 @@ impl Pipeline {
                     }
                 }
                 PipelineCommand::SubscribePipeline(reply) => {
-                    self.overlays_dirty |= self.tool_manager.publish();
+                    self.overlays_dirty |= self.publish_tool_state();
                     let _ = reply.send(self.tool_manager.subscribe_pipeline_state());
                 }
                 PipelineCommand::SubscribeTool { id, reply } => {
-                    self.overlays_dirty |= self.tool_manager.publish();
+                    self.overlays_dirty |= self.publish_tool_state();
                     let _ = reply.send(
                         self.tool_manager
                             .tools
@@ -513,6 +653,19 @@ impl Pipeline {
                     }
                     let _ = reply.send(result.map_err(|e| format!("{e:#}")));
                 }
+                PipelineCommand::SaveAnnotations {
+                    layer,
+                    tile,
+                    load_generation,
+                    path,
+                    reply,
+                } => {
+                    let result = match self.flush_processing(&mut pending_processing_from).await {
+                        Ok(()) => self.save_annotations(layer, tile, load_generation, &path),
+                        Err(error) => Err(error),
+                    };
+                    self.complete_operation(reply, result, Some("Annotations saved"));
+                }
                 PipelineCommand::SelectView {
                     coordinates,
                     load_generation,
@@ -524,26 +677,36 @@ impl Pipeline {
                     }
                 }
                 PipelineCommand::RequestOverlays => self.publish_overlays(),
-                PipelineCommand::InteractionStart(x, y) => {
-                    self.gesture_owner = self.tool_manager.selected_tool;
-                    self.route_interaction_input(
-                        self.gesture_owner,
-                        ToolInput::InteractionStart(x, y),
-                    );
+                PipelineCommand::InteractionStart(x, y, target) => {
+                    if self.matches_canvas(target) {
+                        self.gesture_owner = self.tool_manager.selected_tool;
+                        self.route_interaction_input(
+                            self.gesture_owner,
+                            ToolInput::InteractionStart(x, y),
+                        );
+                    }
                 }
-                PipelineCommand::HandleClick(x, y) => self.route_interaction_input(
-                    self.tool_manager.selected_tool,
-                    ToolInput::HandleClick(x, y),
-                ),
-                PipelineCommand::InteractionMove(x, y) => {
-                    self.route_interaction_input(
-                        self.gesture_owner,
-                        ToolInput::InteractionMove(x, y),
-                    );
+                PipelineCommand::HandleClick(x, y, target) => {
+                    if self.matches_canvas(target) {
+                        self.route_interaction_input(
+                            self.tool_manager.selected_tool,
+                            ToolInput::HandleClick(x, y),
+                        );
+                    }
                 }
-                PipelineCommand::InteractionEnd => {
-                    self.route_interaction_input(self.gesture_owner, ToolInput::InteractionEnd);
-                    self.gesture_owner = None;
+                PipelineCommand::InteractionMove(x, y, target) => {
+                    if self.matches_canvas(target) {
+                        self.route_interaction_input(
+                            self.gesture_owner,
+                            ToolInput::InteractionMove(x, y),
+                        );
+                    }
+                }
+                PipelineCommand::InteractionEnd(target) => {
+                    if self.matches_canvas(target) {
+                        self.route_interaction_input(self.gesture_owner, ToolInput::InteractionEnd);
+                        self.gesture_owner = None;
+                    }
                 }
             }
         }
@@ -612,7 +775,7 @@ impl Pipeline {
         }
         self.gesture_owner = None;
         self.set_view(Coordinates::default());
-        self.last_output = ImageCollection::default();
+        self.last_output = PipelineData::default();
         self.input_images = images;
         self.load_generation = generation;
         self.output_is_current = false;
@@ -624,7 +787,7 @@ impl Pipeline {
     /// Show another plane and direct per-position tool edits to its position. After a failed
     /// run the plane comes from the last successful output, so edits stay on the plane shown.
     fn select_view(&mut self, coordinates: Coordinates) -> anyhow::Result<()> {
-        let shape = self.last_output.get_shape();
+        let shape = self.last_output.images.get_shape();
         ensure!(
             shape.contains(coordinates),
             "Image {} is not loaded",
@@ -633,6 +796,14 @@ impl Pipeline {
         self.set_view(coordinates);
         self.publish_output_frame()
     }
+    /// Match a canvas gesture to the committed load, grid, and plane it came from.
+    fn matches_canvas(&self, target: CanvasTarget) -> bool {
+        target.load_generation == self.load_generation
+            && target.grid == self.last_output.grid
+            && target.coordinates == self.view
+            && !self.last_output.images.is_empty()
+    }
+
     /// Route canvas input to the selected enabled tool.
     fn route_interaction_input(&mut self, id: Option<ToolId>, input: ToolInput) {
         if id != self.tool_manager.selected_tool {
@@ -758,7 +929,7 @@ impl Pipeline {
             }
         }
         self.publish_lost_channels_warning();
-        self.overlays_dirty |= self.tool_manager.publish();
+        self.overlays_dirty |= self.publish_tool_state();
         if mem::take(&mut self.overlays_dirty) {
             self.publish_overlays();
         }
@@ -775,7 +946,9 @@ impl Pipeline {
         }
         self.tool_manager.reconcile(pending);
         for (index, tool) in self.tool_manager.tools.values_mut().enumerate() {
-            if tool.reconcile_state() && tool.is_enabled() {
+            let processing_changed = tool.reconcile_state();
+            let annotations_changed = tool.take_annotation_changes();
+            if (processing_changed || annotations_changed) && tool.is_enabled() {
                 pending.request_processing(index);
             }
         }

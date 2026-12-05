@@ -9,9 +9,9 @@ use indexmap::IndexMap;
 use std::{mem, path::Path, sync::Arc};
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
-    BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection, ChannelSet,
-    PendingProcessing, PipelineState, Position, ToolBackend, ToolChannels, ToolId, ToolState,
-    ToolSummary, get_tool_instance_labels,
+    AnnotationExports, BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection,
+    ChannelSet, PendingProcessing, PipelineState, Position, ToolBackend, ToolChannels, ToolId,
+    ToolState, ToolSummary, get_tool_instance_labels,
 };
 use tokio::sync::watch;
 
@@ -349,7 +349,7 @@ impl ToolManager {
         self.processing_order = current.into_iter().map(|(_, id)| id).collect();
     }
     /// Publish changed tool snapshots and pipeline summaries to subscribers.
-    pub fn publish(&mut self) -> bool {
+    pub fn publish(&mut self, annotation_exports: AnnotationExports) -> bool {
         let mut changed = false;
         for tool in self.tools.values_mut() {
             let state = tool.get_state();
@@ -363,6 +363,7 @@ impl ToolManager {
             });
         }
         let state = PipelineState {
+            annotation_exports,
             selected_tool: self.selected_tool,
             tools: self
                 .tools

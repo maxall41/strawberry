@@ -15,7 +15,9 @@ use strawberry_backend::nervetracer::io::read_tracings_file;
 
 use crate::gui::prompts::ask_annotation_placement;
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
-use strawberry_types::{NerveTracerMessage, NerveTracerState, PipelineObjectMessage, ToolState};
+use strawberry_types::{
+    AnnotationSelection, NerveTracerMessage, NerveTracerState, PipelineObjectMessage, ToolState,
+};
 
 use strawberry_types::ToolFrontend;
 
@@ -51,44 +53,19 @@ impl NerveTracerView {
         spawn_message_processor(self, window, cx);
     }
 
-    /// Prompt for a path and request trace export.
-    fn save_traces(&self, window: &Window, cx: &Context<Self>) {
-        let last_directory = self.last_directory.clone();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let default_dir = last_directory
-                .read()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|p| p.to_string_lossy().to_string()))
-                .unwrap_or_else(|| "~/".to_string());
-
-            let file = FileDialog::new()
-                .add_filter("traces", &["traces", "xml"])
-                .set_directory(&default_dir)
-                .save_file();
-
-            if let Some(file) = file
-                && let Err(e) = this.update(cx, |this, _cx| {
-                    if let Err(e) =
-                        this.base
-                            .send_to_backend(PipelineObjectMessage::NerveTracerMessage(
-                                NerveTracerMessage::SaveTraces(file),
-                            ))
-                    {
-                        eprintln!("Failed to send save traces command: {e}");
-                    }
-                })
-            {
-                eprintln!("Failed to save traces: {e}");
-            }
-        })
-        .detach();
-    }
-
     /// Prompt for a traces file and request its import.
     fn load_traces(&self, window: &Window, cx: &Context<Self>) {
+        let Ok(state) = self.state.read() else { return };
+        if state.annotation_read_only {
+            return;
+        }
+        let selection = AnnotationSelection {
+            revision: state.annotation_revision,
+            position: state.traces.get_selected_position(),
+        };
+        let shape = state.shape;
+        drop(state);
         let last_directory = self.last_directory.clone();
-        let state = self.state.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let default_dir = last_directory
@@ -110,12 +87,7 @@ impl NerveTracerView {
                     *dir = Some(parent.to_path_buf());
                 }
 
-                let Ok((selected, shape)) = state
-                    .read()
-                    .map(|state| (state.traces.get_selected_position(), state.shape))
-                else {
-                    return;
-                };
+                let selected = selection.position;
                 // Unreadable files load as usual so the backend reports why they failed.
                 let saved = read_tracings_file(&file)
                     .map_or_default(|tracings| tracings.get_saved_positions(selected));
@@ -129,7 +101,7 @@ impl NerveTracerView {
                     if let Err(e) =
                         this.base
                             .send_to_backend(PipelineObjectMessage::NerveTracerMessage(
-                                NerveTracerMessage::LoadTraces(file, placement),
+                                NerveTracerMessage::LoadTraces(file, placement, selection),
                             ))
                     {
                         eprintln!("Failed to send load traces command: {e}");
@@ -143,11 +115,11 @@ impl NerveTracerView {
     }
 
     /// Commit the pending trace segments to a path.
-    fn commit_segments(&self) {
+    fn commit_segments(&self, selection: AnnotationSelection) {
         if let Err(e) = self
             .base
             .send_to_backend(PipelineObjectMessage::NerveTracerMessage(
-                NerveTracerMessage::CommitCurrentPathSegments(),
+                NerveTracerMessage::CommitCurrentPathSegments(selection),
             ))
         {
             eprintln!("Failed to send commit segments command: {e}");
@@ -155,11 +127,11 @@ impl NerveTracerView {
     }
 
     /// Request removal of a pending trace segment.
-    fn delete_uncommitted_segment(&self, segment_id: usize) {
+    fn delete_uncommitted_segment(&self, segment_id: usize, selection: AnnotationSelection) {
         if let Err(e) = self
             .base
             .send_to_backend(PipelineObjectMessage::NerveTracerMessage(
-                NerveTracerMessage::DeleteUncomittedPathSegment(segment_id),
+                NerveTracerMessage::DeleteUncomittedPathSegment(segment_id, selection),
             ))
         {
             eprintln!("Failed to send delete uncommitted segment command: {e}");
@@ -167,11 +139,11 @@ impl NerveTracerView {
     }
 
     /// Request removal of a committed trace path.
-    fn delete_path(&self, path_id: usize) {
+    fn delete_path(&self, path_id: usize, selection: AnnotationSelection) {
         if let Err(e) = self
             .base
             .send_to_backend(PipelineObjectMessage::NerveTracerMessage(
-                NerveTracerMessage::DeletePath(path_id),
+                NerveTracerMessage::DeletePath(path_id, selection),
             ))
         {
             eprintln!("Failed to send delete path command: {e}");
@@ -179,11 +151,16 @@ impl NerveTracerView {
     }
 
     /// Request removal of a segment from a committed trace path.
-    fn delete_path_segment(&self, path_id: usize, segment_id: usize) {
+    fn delete_path_segment(
+        &self,
+        path_id: usize,
+        segment_id: usize,
+        selection: AnnotationSelection,
+    ) {
         if let Err(e) = self
             .base
             .send_to_backend(PipelineObjectMessage::NerveTracerMessage(
-                NerveTracerMessage::DeletePathSegmentInCommitedPath(path_id, segment_id),
+                NerveTracerMessage::DeletePathSegmentInCommitedPath(path_id, segment_id, selection),
             ))
         {
             eprintln!("Failed to send delete path segment command: {e}");
@@ -209,18 +186,15 @@ impl NerveTracerView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.commit_segments();
+        let selection = self
+            .state
+            .read()
+            .ok()
+            .map(|state| Self::get_annotation_selection(&state));
+        if let Some(selection) = selection {
+            self.commit_segments(selection);
+        }
         cx.notify();
-    }
-
-    /// Handle the keyboard action to save traces.
-    fn save_traces_action(
-        &mut self,
-        _: &NerveTracerSaveTraces,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.save_traces(window, cx);
     }
 
     /// Handle the keyboard action to load traces.
@@ -248,12 +222,21 @@ impl NerveTracerView {
         ))
     }
 
+    /// Capture the trace list version and position used by an edit.
+    const fn get_annotation_selection(state: &NerveTracerState) -> AnnotationSelection {
+        AnnotationSelection {
+            revision: state.annotation_revision,
+            position: state.traces.get_selected_position(),
+        }
+    }
+
     /// Build the segments section for the nervetracer view.
     fn render_segments_section(
         &self,
         state: &NerveTracerState,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let selection = Self::get_annotation_selection(state);
         let mut list = tool_panel::list_for_tool(
             "segments-list",
             &self.segments_scroll,
@@ -275,9 +258,10 @@ impl NerveTracerView {
                     .child(
                         Button::new(("delete-segment", i))
                             .variant(ButtonVariant::Delete)
+                            .disabled(state.annotation_read_only)
                             .tooltip_text("Delete segment")
                             .on_click(cx.listener(move |this, _, _, _| {
-                                this.delete_uncommitted_segment(i);
+                                this.delete_uncommitted_segment(i, selection);
                             })),
                     ),
             );
@@ -288,9 +272,11 @@ impl NerveTracerView {
                 .large()
                 .w_full()
                 .label("Commit path")
-                .disabled(state.get_current_path_segments().is_empty())
+                .disabled(
+                    state.annotation_read_only || state.get_current_path_segments().is_empty(),
+                )
                 .tooltip_text("Commit segments to a path (⌘C)")
-                .on_click(cx.listener(|this, _, _, _| this.commit_segments())),
+                .on_click(cx.listener(move |this, _, _, _| this.commit_segments(selection))),
         )
     }
 
@@ -300,6 +286,7 @@ impl NerveTracerView {
         state: &NerveTracerState,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let selection = Self::get_annotation_selection(state);
         let mut list =
             tool_panel::list_for_tool("paths-list", &self.paths_scroll, &self.base.focus_handle);
         if state.get_paths().is_empty() {
@@ -335,8 +322,11 @@ impl NerveTracerView {
                     .child(
                         Button::new(("delete-path", path_id))
                             .variant(ButtonVariant::Delete)
+                            .disabled(state.annotation_read_only)
                             .tooltip_text("Delete path")
-                            .on_click(cx.listener(move |this, _, _, _| this.delete_path(path_id))),
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.delete_path(path_id, selection);
+                            })),
                     ),
             );
             for (segment_id, _) in path.iter().enumerate() {
@@ -355,9 +345,12 @@ impl NerveTracerView {
                                 format!("delete-path-{path_id}-segment-{segment_id}").into(),
                             ))
                             .variant(ButtonVariant::Delete)
+                            .disabled(state.annotation_read_only)
                             .tooltip_text("Delete path segment")
                             .on_click(cx.listener(
-                                move |this, _, _, _| this.delete_path_segment(path_id, segment_id),
+                                move |this, _, _, _| {
+                                    this.delete_path_segment(path_id, segment_id, selection);
+                                },
                             )),
                         ),
                 );
@@ -365,38 +358,28 @@ impl NerveTracerView {
         }
         tool_panel::section("Paths")
             .child(list)
-            .child(Self::render_storage_buttons(cx))
+            .child(Self::render_storage_buttons(state.annotation_read_only, cx))
     }
 
     /// Build the storage buttons for the nervetracer view.
-    fn render_storage_buttons(cx: &Context<Self>) -> impl IntoElement + use<> {
-        tool_panel::file_actions()
-            .child(
-                Button::new("trace-load")
-                    .compact()
-                    .flex_1()
-                    .min_w_0()
-                    .label("Load traces")
-                    .tooltip_text("⌘L")
-                    .on_click(cx.listener(|this, _, window, cx| this.load_traces(window, cx))),
-            )
-            .child(
-                Button::new("trace-save")
-                    .compact()
-                    .flex_1()
-                    .min_w_0()
-                    .label("Save traces")
-                    .tooltip_text("⌘S")
-                    .on_click(cx.listener(|this, _, window, cx| this.save_traces(window, cx))),
-            )
+    fn render_storage_buttons(
+        annotation_read_only: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        tool_panel::file_actions().child(
+            Button::new("trace-load")
+                .compact()
+                .flex_1()
+                .min_w_0()
+                .label("Load traces")
+                .disabled(annotation_read_only)
+                .tooltip_text("⌘L")
+                .on_click(cx.listener(|this, _, window, cx| this.load_traces(window, cx))),
+        )
     }
 }
 
-actions!([
-    NerveTracerCommitSegments,
-    NerveTracerSaveTraces,
-    NerveTracerLoadTraces
-]);
+actions!([NerveTracerCommitSegments, NerveTracerLoadTraces]);
 
 impl FrontendMessageHandler for NerveTracerView {
     type State = NerveTracerState;
@@ -460,7 +443,6 @@ impl Render for NerveTracerView {
                 )
             })
             .on_action(cx.listener(Self::commit_segments_action))
-            .on_action(cx.listener(Self::save_traces_action))
             .on_action(cx.listener(Self::load_traces_action))
             .when(state.shape.c > 1, |el| {
                 el.child(Self::render_channel_selector(&state, cx))
@@ -479,7 +461,6 @@ impl ToolFrontend for NerveTracerView {
 
         cx.bind_keys([
             KeyBinding::new("cmd-c", NerveTracerCommitSegments, Some("NerveTracerView")),
-            KeyBinding::new("cmd-s", NerveTracerSaveTraces, Some("NerveTracerView")),
             KeyBinding::new("cmd-l", NerveTracerLoadTraces, Some("NerveTracerView")),
         ]);
 

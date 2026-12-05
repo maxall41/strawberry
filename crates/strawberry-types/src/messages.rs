@@ -6,9 +6,10 @@ use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, Inference
 use strawberry_processing::threshold::AutoThresholdMethod;
 
 use super::{
-    AnnotationKind, AnnotationPlacement, BackendToolType, BrushRadius, ClassId, Coordinates,
-    DatasetImportMode, ExportScope, ImageArrangement, ObjectSizeFilterMode, RgbColor,
-    SegmentationOutputMode, Shape, StrokeId, ToolState,
+    AnnotationGrid, AnnotationKind, AnnotationLayerId, AnnotationPlacement, AnnotationSelection,
+    BackendToolType, BrushRadius, CanvasTarget, ClassId, Coordinates, CountReviewTarget,
+    DatasetImportMode, ExportScope, ImageArrangement, ObjectSizeFilterMode, Position, RgbColor,
+    SegmentationOutputMode, Shape, StrokeId, ToolState, overlay::OverlayCollection,
 };
 
 /// The displayed output plane.
@@ -18,6 +19,10 @@ pub struct OutputFrame {
     pub coordinates: Coordinates,
     pub shape: Shape,
     pub image: Arc<RgbaImage>,
+    pub grid: AnnotationGrid,
+    pub revision: u64,
+    pub annotation_overlays: OverlayCollection,
+    pub annotation_layers_for_export: Vec<AnnotationLayerId>,
     /// False when a failed run left an older result on screen.
     pub is_current: bool,
 }
@@ -123,12 +128,11 @@ pub enum SobelMessage {
 
 #[derive(Debug, Clone)]
 pub enum NerveTracerMessage {
-    CommitCurrentPathSegments(),
-    DeleteUncomittedPathSegment(usize),
-    DeletePathSegmentInCommitedPath(usize, usize),
-    DeletePath(usize),
-    SaveTraces(PathBuf),
-    LoadTraces(PathBuf, AnnotationPlacement),
+    CommitCurrentPathSegments(AnnotationSelection),
+    DeleteUncomittedPathSegment(usize, AnnotationSelection),
+    DeletePathSegmentInCommitedPath(usize, usize, AnnotationSelection),
+    DeletePath(usize, AnnotationSelection),
+    LoadTraces(PathBuf, AnnotationPlacement, AnnotationSelection),
     SelectChannel(usize),
 }
 
@@ -142,12 +146,11 @@ pub enum CountMessage {
     SetMode(CounterMode),
     SetActiveCountType(u16),
     SetActiveTool(Option<CounterTool>),
-    SaveCounts(PathBuf),
-    LoadCounts(PathBuf, AnnotationPlacement),
+    LoadCounts(PathBuf, AnnotationPlacement, AnnotationSelection),
     CopyToManual,
     ReviewNavigatePrevious,
     ReviewNavigateNext,
-    DeleteCurrentCount,
+    DeleteCurrentCount(CountReviewTarget),
     DeletionLasso(Vec<(u64, u64)>),
 }
 
@@ -283,9 +286,16 @@ pub enum PipelineCommand {
         scope: ExportScope,
         reply: CommandResult,
     },
-    HandleClick(u64, u64),
+    SaveAnnotations {
+        layer: AnnotationLayerId,
+        tile: Position,
+        load_generation: u64,
+        path: PathBuf,
+        reply: CommandResult,
+    },
+    HandleClick(u64, u64, CanvasTarget),
     RequestOverlays,
-    InteractionStart(u64, u64),
-    InteractionMove(u64, u64),
-    InteractionEnd,
+    InteractionStart(u64, u64, CanvasTarget),
+    InteractionMove(u64, u64, CanvasTarget),
+    InteractionEnd(CanvasTarget),
 }

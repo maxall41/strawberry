@@ -19,8 +19,8 @@ use strawberry_backend::counter::io::read_marker_file;
 use crate::gui::{icon::Icon, prompts::ask_annotation_placement};
 use crate::tools::{FrontendMessageHandler, spawn_message_processor};
 use strawberry_types::{
-    CountData, CountMessage, CounterMode, CounterState, CounterTool, PipelineObjectMessage,
-    ToolState, consts::CIRCLE_COLORS,
+    AnnotationSelection, CountData, CountMessage, CountReviewTarget, CounterMode, CounterState,
+    CounterTool, PipelineObjectMessage, ToolState, consts::CIRCLE_COLORS,
 };
 
 use strawberry_types::ToolFrontend;
@@ -66,47 +66,20 @@ impl CounterView {
         spawn_message_processor(self, window, cx);
     }
 
-    /// Prompt for a path and request count export.
-    fn save_counts(&self, window: &Window, cx: &Context<Self>) {
-        let image_directory = self.image_directory.clone();
-
-        cx.spawn_in(window, async move |this, cx| {
-            let default_dir = image_directory
-                .read()
-                .ok()
-                .and_then(|guard| guard.as_ref().map(|p| p.to_string_lossy().to_string()))
-                .unwrap_or_else(|| "~/".to_string());
-
-            println!("default_dir {default_dir:?}");
-
-            let file = FileDialog::new()
-                .add_filter("xml", &["xml"])
-                .set_directory(&default_dir)
-                .save_file();
-
-            if let Some(file) = file
-                && let Err(e) = this.update(cx, |this, _cx| {
-                    if let Err(e) = this
-                        .base
-                        .send_to_backend(PipelineObjectMessage::CountMessage(
-                            CountMessage::SaveCounts(file),
-                        ))
-                    {
-                        eprintln!("Failed to send save counts command: {e}");
-                    }
-                })
-            {
-                eprintln!("Failed to update count types: {e}");
-            }
-        })
-        .detach();
-    }
-
     /// Prompt for a counts file and request its import.
     fn load_counts(&self, window: &Window, cx: &Context<Self>) {
+        let Ok(state) = self.state.read() else { return };
+        if state.annotation_read_only {
+            return;
+        }
+        let selection = AnnotationSelection {
+            revision: state.annotation_revision,
+            position: state.counts.get_selected_position(),
+        };
+        let shape = state.shape;
+        drop(state);
         let last_directory = self.last_directory.clone();
         let image_directory = self.image_directory.clone();
-        let state = self.state.clone();
 
         cx.spawn_in(window, async move |this, cx| {
             let default_dir = last_directory
@@ -134,12 +107,7 @@ impl CounterView {
                     *dir = Some(parent.to_path_buf());
                 }
 
-                let Ok((selected, shape)) = state
-                    .read()
-                    .map(|state| (state.counts.get_selected_position(), state.shape))
-                else {
-                    return;
-                };
+                let selected = selection.position;
                 // Unreadable files load as usual so the backend reports why they failed.
                 let saved = read_marker_file(&file)
                     .map_or_default(|file| file.get_saved_positions(shape, selected));
@@ -153,7 +121,7 @@ impl CounterView {
                     if let Err(e) = this
                         .base
                         .send_to_backend(PipelineObjectMessage::CountMessage(
-                            CountMessage::LoadCounts(file, placement),
+                            CountMessage::LoadCounts(file, placement, selection),
                         ))
                     {
                         eprintln!("Failed to send load counts command: {e}");
@@ -399,18 +367,15 @@ impl CounterView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.send_delete_current_count();
+        let target = self
+            .state
+            .read()
+            .ok()
+            .and_then(|state| Self::get_review_target(&state));
+        if let Some(target) = target {
+            self.send_delete_current_count(target);
+        }
         cx.notify();
-    }
-
-    /// Handle the keyboard action to save counts.
-    fn save_counts_action(
-        &mut self,
-        _: &CounterSaveCounts,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.save_counts(window, cx);
     }
 
     /// Handle the keyboard action to load counts.
@@ -782,15 +747,17 @@ impl CounterView {
     fn render_tool_button(
         tool: CounterTool,
         label: &'static str,
-        is_active: bool,
+        state: &CounterState,
         shortcut: &'static str,
         cx: &Context<Self>,
     ) -> Button {
+        let is_active = state.active_tool == Some(tool);
         Button::new(ElementId::Name(format!("tool-button-{tool:?}").into()))
             .variant(ButtonVariant::Ghost)
             .compact()
             .px_1()
             .selected(is_active)
+            .disabled(state.annotation_read_only && tool != CounterTool::Review)
             .flex_1()
             .min_w_0()
             .label(label)
@@ -811,33 +778,27 @@ impl CounterView {
             ]
             .into_iter()
             .map(|(tool, label, shortcut)| {
-                Self::render_tool_button(tool, label, state.active_tool == Some(tool), shortcut, cx)
+                Self::render_tool_button(tool, label, state, shortcut, cx)
             }),
         )
     }
 
     /// Build the storage buttons for the counter view.
-    fn render_storage_buttons(cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn render_storage_buttons(
+        annotation_read_only: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         tool_panel::section("Count data").child(
-            tool_panel::file_actions()
-                .child(
-                    Button::new("counter-load")
-                        .compact()
-                        .flex_1()
-                        .min_w_0()
-                        .label("Load counts")
-                        .tooltip_text("⌘L")
-                        .on_click(cx.listener(|this, _, window, cx| this.load_counts(window, cx))),
-                )
-                .child(
-                    Button::new("counter-save")
-                        .compact()
-                        .flex_1()
-                        .min_w_0()
-                        .label("Save counts")
-                        .tooltip_text("⌘S")
-                        .on_click(cx.listener(|this, _, window, cx| this.save_counts(window, cx))),
-                ),
+            tool_panel::file_actions().child(
+                Button::new("counter-load")
+                    .compact()
+                    .flex_1()
+                    .min_w_0()
+                    .label("Load counts")
+                    .disabled(annotation_read_only)
+                    .tooltip_text("⌘L")
+                    .on_click(cx.listener(|this, _, window, cx| this.load_counts(window, cx))),
+            ),
         )
     }
 
@@ -891,12 +852,14 @@ impl CounterView {
                     .large()
                     .w_full()
                     .label("Copy to manual")
+                    .disabled(state.annotation_read_only)
                     .on_click(cx.listener(|this, _, _, _| this.copy_to_manual())),
             )
     }
 
     /// Build the review ui for the counter view.
     fn render_review_ui(state: &CounterState, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let target = Self::get_review_target(state);
         let counts = state
             .active_count_type
             .map_or(&[][..], |id| state.get_manual_counts(id));
@@ -953,9 +916,12 @@ impl CounterView {
                     .compact()
                     .w_full()
                     .label("Delete count")
+                    .disabled(state.annotation_read_only)
                     .tooltip_text("⌘D")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.send_delete_current_count();
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(target) = target {
+                            this.send_delete_current_count(target);
+                        }
                         cx.notify();
                     })),
             );
@@ -986,12 +952,24 @@ impl CounterView {
         }
     }
 
+    /// Capture the rendered count and annotation revision before sending a deletion request.
+    fn get_review_target(state: &CounterState) -> Option<CountReviewTarget> {
+        Some(CountReviewTarget {
+            selection: AnnotationSelection {
+                revision: state.annotation_revision,
+                position: state.counts.get_selected_position(),
+            },
+            count_type: state.active_count_type?,
+            index: state.review_current_index,
+        })
+    }
+
     /// Request deletion of the count currently under review.
-    fn send_delete_current_count(&self) {
+    fn send_delete_current_count(&self, target: CountReviewTarget) {
         if let Err(e) = self
             .base
             .send_to_backend(PipelineObjectMessage::CountMessage(
-                CountMessage::DeleteCurrentCount,
+                CountMessage::DeleteCurrentCount(target),
             ))
         {
             eprintln!("Failed to send delete current count command: {e}");
@@ -1007,7 +985,6 @@ actions!([
     CounterReviewPrevious,
     CounterReviewNext,
     CounterDeleteCount,
-    CounterSaveCounts,
     CounterLoadCounts,
     CounterNewCountType,
     CounterSelectType1,
@@ -1100,7 +1077,6 @@ impl Render for CounterView {
             .on_action(cx.listener(Self::review_previous_action))
             .on_action(cx.listener(Self::review_next_action))
             .on_action(cx.listener(Self::delete_count_action))
-            .on_action(cx.listener(Self::save_counts_action))
             .on_action(cx.listener(Self::load_counts_action))
             .on_action(cx.listener(Self::new_count_type_action))
             .on_action(cx.listener(Self::select_count_type_1_action))
@@ -1117,7 +1093,7 @@ impl Render for CounterView {
                 CounterMode::Manual => div().child(self.render_manual_ui(&state, cx)),
                 CounterMode::Auto => div().child(Self::render_auto_ui(&state, cx)),
             })
-            .child(Self::render_storage_buttons(cx))
+            .child(Self::render_storage_buttons(state.annotation_read_only, cx))
     }
 }
 
@@ -1136,7 +1112,6 @@ impl ToolFrontend for CounterView {
             KeyBinding::new("left", CounterReviewPrevious, Some("CounterView")),
             KeyBinding::new("right", CounterReviewNext, Some("CounterView")),
             KeyBinding::new("cmd-d", CounterDeleteCount, Some("CounterView")),
-            KeyBinding::new("cmd-s", CounterSaveCounts, Some("CounterView")),
             KeyBinding::new("cmd-l", CounterLoadCounts, Some("CounterView")),
             KeyBinding::new("cmd-n", CounterNewCountType, Some("CounterView")),
             KeyBinding::new("cmd-1", CounterSelectType1, Some("CounterView")),

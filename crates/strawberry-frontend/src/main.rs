@@ -45,8 +45,8 @@ use std::time::Duration;
 use std::{mem, panic, ptr};
 use strawberry_backend::{Pipeline, hyperstack::collect_file_names};
 use strawberry_types::{
-    Coordinates, ExportScope, FeedbackLevel, FrontendMessage, ImageArrangement, OutputFrame,
-    PipelineCommand, PipelineProgress, PlaneProgress, Shape,
+    CanvasTarget, Coordinates, ExportScope, FeedbackLevel, FrontendMessage, ImageArrangement,
+    OutputFrame, PipelineCommand, PipelineProgress, PlaneProgress, Shape,
     overlay::{CircleStyle, OverlayCollection, OverlayElement},
 };
 use tokio::{
@@ -153,6 +153,8 @@ struct PrimaryViewer {
     output_is_current: bool,
     img_coords: Arc<RwLock<Option<Bounds<Pixels>>>>,
     overlays: OverlayCollection,
+    annotation_overlays: OverlayCollection,
+    canvas_target: Option<CanvasTarget>,
     annotation_images: HashMap<usize, (Arc<RgbaImage>, Arc<RenderImage>)>,
     snap_target: Option<(f32, f32)>,
     toasts: Vec<Entity<FeedbackModal>>,
@@ -454,6 +456,12 @@ impl PrimaryViewer {
             self.set_hyperstack_view(frame.coordinates, frame.shape, cx);
         }
         self.output_is_current = frame.is_current;
+        self.canvas_target = Some(CanvasTarget {
+            load_generation: frame.load_generation,
+            grid: frame.grid,
+            coordinates: frame.coordinates,
+        });
+        self.annotation_overlays = frame.annotation_overlays;
         if ptr::eq(self.displayed_frame.as_ptr(), Arc::as_ptr(&frame.image)) {
             cx.notify();
             return;
@@ -502,6 +510,8 @@ impl PrimaryViewer {
         self.image_loaded = false;
         self.output_is_current = false;
         self.displayed_frame = Weak::new();
+        self.canvas_target = None;
+        self.annotation_overlays = OverlayCollection::new();
         cx.notify();
     }
 
@@ -985,6 +995,18 @@ impl PrimaryViewer {
             .then_some((x, y))
     }
 
+    /// Collect committed and transient overlays in drawing order without replacing layers.
+    fn canvas_overlays(&self) -> Vec<&strawberry_types::ToolOverlay> {
+        let mut overlays: Vec<_> = self
+            .annotation_overlays
+            .overlays
+            .iter()
+            .chain(&self.overlays.overlays)
+            .collect();
+        overlays.sort_by_key(|overlay| overlay.z_order);
+        overlays
+    }
+
     // Render a single overlay element
     /// Build the overlay element for the main view.
     fn render_overlay_element(
@@ -1144,17 +1166,18 @@ impl Render for PrimaryViewer {
                     let mouse_x = event.position.x;
                     let mouse_y = event.position.y;
 
-                    if let Some((image_x, image_y)) =
-                        this.screen_to_image_coords(f32::from(mouse_x), f32::from(mouse_y))
+                    if let Some(target) = this.canvas_target
+                        && let Some((image_x, image_y)) =
+                            this.screen_to_image_coords(f32::from(mouse_x), f32::from(mouse_y))
                     {
                         // Send both interaction start (for lasso) and click (for place/delete)
                         if let Err(e) = mouse_down_sender
-                            .send(PipelineCommand::InteractionStart(image_x, image_y))
+                            .send(PipelineCommand::InteractionStart(image_x, image_y, target))
                         {
                             eprintln!("Error sending interaction start: {e}");
                         }
-                        if let Err(e) =
-                            mouse_down_sender.send(PipelineCommand::HandleClick(image_x, image_y))
+                        if let Err(e) = mouse_down_sender
+                            .send(PipelineCommand::HandleClick(image_x, image_y, target))
                         {
                             eprintln!("Error sending click event: {e}");
                         }
@@ -1173,12 +1196,13 @@ impl Render for PrimaryViewer {
                 let mouse_x = event.position.x;
                 let mouse_y = event.position.y;
 
-                if let Some((image_x, image_y)) =
-                    this.screen_to_image_coords(f32::from(mouse_x), f32::from(mouse_y))
+                if let Some(target) = this.canvas_target
+                    && let Some((image_x, image_y)) =
+                        this.screen_to_image_coords(f32::from(mouse_x), f32::from(mouse_y))
                 {
                     let _ = this
                         .command_sender
-                        .send(PipelineCommand::InteractionMove(image_x, image_y));
+                        .send(PipelineCommand::InteractionMove(image_x, image_y, target));
                 }
             },
         ));
@@ -1186,7 +1210,11 @@ impl Render for PrimaryViewer {
         let img = img.on_mouse_up_out(
             gpui::MouseButton::Left,
             cx.listener(|this, _, _, _| {
-                let _ = this.command_sender.send(PipelineCommand::InteractionEnd);
+                if let Some(target) = this.canvas_target {
+                    let _ = this
+                        .command_sender
+                        .send(PipelineCommand::InteractionEnd(target));
+                }
             }),
         );
         let img = img.on_mouse_up(
@@ -1196,7 +1224,11 @@ impl Render for PrimaryViewer {
                       _event: &MouseUpEvent,
                       _window: &mut Window,
                       _cx: &mut Context<Self>| {
-                    if let Err(e) = this.command_sender.send(PipelineCommand::InteractionEnd) {
+                    if let Some(target) = this.canvas_target
+                        && let Err(e) = this
+                            .command_sender
+                            .send(PipelineCommand::InteractionEnd(target))
+                    {
                         eprintln!("Error sending interaction end: {e}");
                     }
                 },
@@ -1249,8 +1281,9 @@ impl Render for PrimaryViewer {
                         // One layout establishes the image and every annotation's pixel grid.
                         .child(img)
                         .children(
-                            self.overlays
-                                .all_elements()
+                            self.canvas_overlays()
+                                .into_iter()
+                                .flat_map(|overlay| &overlay.elements)
                                 .enumerate()
                                 .map(|element| self.render_overlay_element(element)),
                         ),
@@ -1573,6 +1606,8 @@ fn main() -> Result<()> {
                     output_is_current: false,
                     img_coords: Arc::new(RwLock::new(None)),
                     overlays: OverlayCollection::new(),
+                    annotation_overlays: OverlayCollection::new(),
+                    canvas_target: None,
                     annotation_images: HashMap::new(),
                     snap_target: None,
                     toasts: vec![],

@@ -99,6 +99,11 @@ pub struct NerveTracerState {
     /// Traces are saved only to dedicated trace files, never to pipeline archives.
     #[serde(skip)]
     pub traces: PerPosition<PositionTraces>,
+    /// Whether direct editing is disabled for the displayed layer.
+    #[serde(skip)]
+    pub annotation_read_only: bool,
+    #[serde(skip)]
+    pub annotation_revision: u64,
     #[serde(skip)]
     pub first_point: Option<(u64, u64)>,
     #[serde(alias = "selected_layer", alias = "selected_image_index")]
@@ -266,7 +271,13 @@ impl<T: Clone + Default> PerPosition<T> {
     /// Return the selected position's value, if one has been recorded.
     #[must_use]
     pub fn get_selected(&self) -> Option<&T> {
-        self.positions.get(&self.selected).map(Arc::as_ref)
+        self.get_position(self.selected)
+    }
+
+    /// Return the recorded value at a specific position.
+    #[must_use]
+    pub fn get_position(&self, position: Position) -> Option<&T> {
+        self.positions.get(&position).map(Arc::as_ref)
     }
 
     /// Return the selected position's value, creating an empty one if needed.
@@ -288,6 +299,21 @@ impl<T: Clone + Default> PerPosition<T> {
         self.positions
             .iter()
             .map(|(&position, value)| (position, value.as_ref()))
+    }
+
+    /// Map all positions and merge records at coincident destinations in source order.
+    #[must_use]
+    pub fn map_positions(
+        &self,
+        map: impl Fn(Position) -> Position,
+        mut merge: impl FnMut(&mut T, &T),
+    ) -> Self {
+        let mut output = Self::default();
+        output.select(map(self.selected));
+        for (position, value) in self.iter() {
+            merge(output.get_position_mut(map(position)), value);
+        }
+        output
     }
 
     /// Iterate over the recorded positions on the selected position's mosaic tile, in
@@ -331,6 +357,11 @@ pub struct CounterState {
     pub is_enabled: bool,
     #[serde(skip)]
     pub counts: PerPosition<PositionCounts>,
+    /// Whether direct editing is disabled for the displayed layer.
+    #[serde(skip)]
+    pub annotation_read_only: bool,
+    #[serde(skip)]
+    pub annotation_revision: u64,
     /// Shape of the images being counted, which numbers count positions in files.
     #[serde(skip)]
     pub shape: Shape,

@@ -1,3 +1,4 @@
+mod annotation_author;
 pub mod base;
 pub mod cache;
 pub mod compositor;

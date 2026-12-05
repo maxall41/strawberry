@@ -140,6 +140,7 @@ pub struct ToolSummary {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineState {
+    pub annotation_exports: crate::AnnotationExports,
     pub tools: Vec<ToolSummary>,
     pub selected_tool: Option<ToolId>,
 }

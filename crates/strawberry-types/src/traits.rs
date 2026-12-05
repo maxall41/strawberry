@@ -2,8 +2,9 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use crate::{
-    BackendToolType, CacheSlot, ChannelSet, ImageCollection, PersistedState, PipelineObjectMessage,
-    PlaneProgress, Position, Shape, ToolInput, ToolState, overlay::ToolOverlay,
+    AnnotationView, BackendToolType, CacheSlot, ChannelSet, ImageAnnotations, ImageCollection,
+    PersistedState, PipelineData, PipelineObjectMessage, PlaneProgress, Position, Shape,
+    StageImages, ToolId, ToolInput, ToolState, overlay::ToolOverlay,
 };
 
 /// Named files stored alongside a tool's configuration in a pipeline archive.
@@ -60,9 +61,43 @@ pub trait ToolBackend: Send + Sync {
     /// Returns an error if processing fails.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
-        report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()>;
+        _images: &mut ImageCollection,
+        _report_planes: ReportPlaneProgress,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Process and return cacheable image work, including any image-derived annotations.
+    ///
+    /// # Errors
+    /// Returns an error if image processing fails.
+    async fn process_stage_images(
+        &mut self,
+        images: ImageCollection,
+        report: ReportPlaneProgress,
+    ) -> anyhow::Result<StageImages> {
+        let mut result = StageImages::new(images);
+        self.process(&mut result.images, report).await?;
+        Ok(result)
+    }
+
+    /// Contribute or transform layers after resolving this stage's image work.
+    fn process_annotations(
+        &self,
+        _data: &mut PipelineData,
+        _id: ToolId,
+        _input: Shape,
+        _annotations: &ImageAnnotations,
+    ) {
+    }
+
+    /// Adopt the final layer and the input grid recorded by a successful pass.
+    fn set_annotation_view(&mut self, _view: AnnotationView<'_>) {}
+
+    /// Return whether an authoring operation needs to run the annotation pipeline again.
+    fn take_annotation_changes(&mut self) -> bool {
+        false
+    }
 
     /// Check if this tool is currently enabled
     fn is_enabled(&self) -> bool;
@@ -175,7 +210,7 @@ pub trait ToolBackend: Send + Sync {
         &self,
         _slot: CacheSlot,
         _input: &ImageCollection,
-    ) -> Option<ImageCollection> {
+    ) -> Option<StageImages> {
         None
     }
 
@@ -187,7 +222,7 @@ pub trait ToolBackend: Send + Sync {
         &mut self,
         _slot: CacheSlot,
         _input: &ImageCollection,
-        _output: ImageCollection,
+        _output: StageImages,
     ) {
     }
 
@@ -196,9 +231,6 @@ pub trait ToolBackend: Send + Sync {
 
     /// Keep only the cached results of these channels, discarding every other channel's entry.
     fn retain_cached_channels(&mut self, _channels: &ChannelSet) {}
-
-    /// Drop results derived from processed channels, for when the tool is left with none.
-    fn clear_processed_results(&mut self) {}
 
     /// Invalidate reusable output while retaining input needed for canvas interactions.
     fn invalidate_cached_output(&mut self) {

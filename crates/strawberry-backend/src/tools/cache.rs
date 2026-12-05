@@ -10,7 +10,7 @@ use strawberry_types::{
     CounterMode, CounterState, DecomposerState, DifferenceOfGaussiansState, GaussianBlurState,
     GrayscaleState, ImageCollection, LocalMaximaState, MorphologyState, NerveTracerState,
     ObjectSizeFilterState, RgbColor, RollingBallState, SegmentationOutputMode, Shape, SobelState,
-    ThresholdState, WatershedState,
+    StageImages, ThresholdState, WatershedState,
 };
 
 pub trait SyncState {
@@ -88,7 +88,7 @@ struct CachedRun<TSettings> {
     input_shape: Shape,
     // Weak references preserve plane identity without retaining the input pixels.
     input_planes: Vec<Weak<RgbaImage>>,
-    output: ImageCollection,
+    output: StageImages,
 }
 
 /// Check that the collection still has the same shape and planes at each coordinate.
@@ -187,7 +187,7 @@ impl<TState: SyncState> ToolCache<TState> {
         state: &TState,
         slot: CacheSlot,
         input: &ImageCollection,
-    ) -> Option<ImageCollection> {
+    ) -> Option<StageImages> {
         let cached = self.get_run(slot)?;
         if state.processing_differs(&cached.settings) || self.input_differs(slot, input) {
             return None;
@@ -202,7 +202,7 @@ impl<TState: SyncState> ToolCache<TState> {
         state: &TState,
         slot: CacheSlot,
         input: &ImageCollection,
-        output: ImageCollection,
+        output: StageImages,
     ) {
         let run = CachedRun {
             settings: state.capture_settings(),

@@ -1,24 +1,26 @@
-use crate::tools::{base::ToolEvents, cache::ToolCache};
-use anyhow::{Context as _, anyhow};
+use super::{annotation_author::AnnotationAuthor, base::ToolEvents, cache::ToolCache};
+use anyhow::{Context as _, anyhow, ensure};
 use num_traits::ToPrimitive;
 use strawberry_types::RgbaColor;
 
-use std::{collections::HashMap, mem};
+use std::{collections::HashMap, mem, sync::Arc};
 
+use crate::annotations::render_count;
 use crate::counter::fitting::{find_counts_within_polygon, ramer_douglas_peucker_closed};
 
-use crate::counter::io::{export_counter_to_xml_file, read_marker_file};
+use crate::counter::io::read_marker_file;
 
 use crate::utils::binary_image::BinaryImageWrapper;
 use async_trait::async_trait;
 use image::RgbaImage;
 use lutz::{Pixel, lutz};
-use strawberry_types::consts::CIRCLE_COLORS;
-use strawberry_types::overlay::{CircleStyle, OverlayElement, ToolOverlay};
+use strawberry_types::overlay::{OverlayElement, ToolOverlay};
 use strawberry_types::{
-    BackendToolType, CountData, CountMessage, CounterMode, CounterState, CounterTool,
-    FrontendMessage, ImageCollection, PerPosition, PipelineObjectMessage, PlaneProgressExt,
-    Position, ReportPlaneProgress, Shape, ToolBackend, ToolInput, ToolState,
+    AnnotationLayer, AnnotationRecords, AnnotationView, BackendToolType, CountAnnotations,
+    CountData, CountMessage, CounterMode, CounterState, CounterTool, FrontendMessage,
+    ImageAnnotations, ImageCollection, PerPosition, PipelineData, PipelineObjectMessage,
+    PlaneProgressExt, Position, PositionCounts, ReportPlaneProgress, Shape, StageImages,
+    ToolBackend, ToolInput, ToolState,
 };
 
 /// Distance in pixels from a click within which the delete tool removes counts.
@@ -31,6 +33,7 @@ pub struct Counter {
     pub lasso_points: Vec<(u64, u64)>,
     pub is_lasso_dragging: bool,
     overlays_dirty: bool,
+    annotations: AnnotationAuthor<PositionCounts>,
 }
 
 /// Find the centroid of every connected foreground blob in a binary image.
@@ -74,14 +77,40 @@ impl ToolBackend for Counter {
     /// number positions by the new images' shape; count types are settings and stay.
     fn replace_input(&mut self, shape: Shape) {
         self.state.counts.clear();
+        self.annotations = AnnotationAuthor::default();
         self.state.shape = shape;
         self.state.review_current_index = 0;
     }
     /// Place, review, and show counts on the given position.
     fn select_position(&mut self, position: Position) {
         self.state.counts.select(position);
+        self.annotations.select_position(position);
         self.state.review_current_index = 0;
     }
+    /// Adopt the successful stage geometry and final layer for review.
+    fn set_annotation_view(&mut self, view: AnnotationView<'_>) {
+        if self
+            .annotations
+            .commit(&mut self.state.counts, &view, |records| match records {
+                AnnotationRecords::Counts(layer) => Some(&layer.counts),
+                AnnotationRecords::Traces(_) => None,
+            })
+        {
+            self.cancel_interaction();
+            self.state.review_current_index = 0;
+        }
+        self.state.shape = view.input_shape;
+        self.state.review_current_index = self
+            .state
+            .review_current_index
+            .min(self.active_counts().len().saturating_sub(1));
+    }
+
+    /// Return whether authored counts or metadata need to be published again.
+    fn take_annotation_changes(&mut self) -> bool {
+        self.annotations.take_changes()
+    }
+
     /// Return and clear the pending overlay change flag.
     fn take_overlay_changes(&mut self) -> bool {
         mem::take(&mut self.overlays_dirty)
@@ -97,37 +126,61 @@ impl ToolBackend for Counter {
     }
     /// Return a snapshot of the tool settings for subscribers.
     fn get_state(&self) -> ToolState {
-        ToolState::CounterState(self.state.clone())
+        ToolState::CounterState(self.get_visible_state())
     }
 
-    /// Detect connected components in every plane when automatic mode is active, replacing each
-    /// position's earlier detections with those of its channels and keeping manual counts.
-    async fn process(
+    /// Detect connected components in each processed plane and return them with the cached run.
+    async fn process_stage_images(
         &mut self,
-        images: &mut ImageCollection,
+        images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
-        let shape = images.get_shape();
-        self.state.shape = shape;
-        if self.state.mode != CounterMode::Auto {
-            return Ok(());
+    ) -> anyhow::Result<StageImages> {
+        let mut output = StageImages::new(images);
+        if self.state.mode == CounterMode::Auto {
+            let mut detected: HashMap<Position, Vec<CountData>> = HashMap::new();
+            for (coordinates, plane) in output
+                .images
+                .get_shape()
+                .coordinates()
+                .zip(output.images.planes())
+                .report_progress(report_planes)
+            {
+                detected
+                    .entry(coordinates.position())
+                    .or_default()
+                    .extend(detect_blob_centroids(plane)?);
+            }
+            output.derived.detections = Some(Arc::new(detected));
         }
-        // Every position has a channel, so every position's earlier detections are replaced.
-        let mut detected: HashMap<Position, Vec<CountData>> = HashMap::new();
-        for (coordinates, plane) in shape
-            .coordinates()
-            .zip(images.planes())
-            .report_progress(report_planes)
-        {
-            detected
-                .entry(coordinates.position())
-                .or_default()
-                .extend(detect_blob_centroids(plane)?);
+        Ok(output)
+    }
+
+    /// Contribute authored counts and the measurements available for this image stage.
+    fn process_annotations(
+        &self,
+        data: &mut PipelineData,
+        id: strawberry_types::ToolId,
+        _: Shape,
+        derived: &ImageAnnotations,
+    ) {
+        let mut counts = self.annotations.get_records(data.grid, &self.state.counts);
+        let detections = derived.detections.as_deref();
+        if let Some(detections) = detections {
+            for (&position, values) in detections {
+                counts.get_position_mut(position).auto.clone_from(values);
+            }
         }
-        for (position, auto) in detected {
-            self.state.counts.get_position_mut(position).auto = auto;
-        }
-        Ok(())
+        data.annotations.push(AnnotationLayer::new(
+            id,
+            AnnotationRecords::Counts(CountAnnotations {
+                counts,
+                mode: self.state.mode,
+                names: self.state.count_type_names.clone(),
+                visibility: self.state.count_type_visibility.clone(),
+                measured: detections.is_some(),
+                active_type: self.state.active_count_type,
+            }),
+        ));
     }
 
     /// Apply tool commands and canvas input to this instance.
@@ -141,7 +194,22 @@ impl ToolBackend for Counter {
                 if !self.state.is_enabled {
                     return Ok(());
                 }
-                if let Some(id) = self.state.active_count_type {
+                if self.annotations.read_only {
+                    if matches!(
+                        self.state.active_tool,
+                        Some(CounterTool::Place | CounterTool::Delete)
+                    ) {
+                        self.annotations.ensure_editable()?;
+                    }
+                    return Ok(());
+                }
+                if let Some(id) = self.state.active_count_type
+                    && matches!(
+                        self.state.active_tool,
+                        Some(CounterTool::Place | CounterTool::Delete)
+                    )
+                {
+                    self.annotations.mark_changed();
                     let counts = self
                         .state
                         .counts
@@ -176,6 +244,7 @@ impl ToolBackend for Counter {
                     return Ok(());
                 }
                 if self.state.active_tool == Some(CounterTool::LassoDelete) {
+                    self.annotations.ensure_editable()?;
                     self.cancel_interaction();
                     self.is_lasso_dragging = true;
                     self.lasso_points.push((x, y));
@@ -200,15 +269,18 @@ impl ToolBackend for Counter {
                 };
                 match count_message {
                     CountMessage::NewCountType(id) => {
+                        self.annotations.mark_changed();
                         self.state.count_type_visibility.insert(id, true);
                         self.state.count_type_names.insert(id, format!("Type {id}"));
                         self.state.active_count_type = Some(id);
                     }
                     CountMessage::DeletionLasso(points) => {
+                        self.annotations.ensure_editable()?;
                         let polygon = ramer_douglas_peucker_closed(points);
                         self.delete_counts_inside(&polygon);
                     }
                     CountMessage::SetActiveCountType(id) => {
+                        self.annotations.mark_changed();
                         self.state.active_count_type = Some(id);
                         // The review cursor is per-tool, not per-type; reset it so
                         // it can't dangle past the end of a shorter list.
@@ -218,7 +290,13 @@ impl ToolBackend for Counter {
                         self.state.active_tool = tool;
                     }
                     CountMessage::DeleteCountType(id) => {
-                        for counts in self.state.counts.values_mut() {
+                        self.annotations.mark_changed();
+                        for counts in self
+                            .state
+                            .counts
+                            .values_mut()
+                            .chain(self.annotations.other_records_mut())
+                        {
                             counts.manual.remove(&id);
                         }
                         self.state.count_type_visibility.remove(&id);
@@ -231,6 +309,7 @@ impl ToolBackend for Counter {
                         }
                     }
                     CountMessage::ToggleCountTypeVisibility(id) => {
+                        self.annotations.mark_changed();
                         let current_visibility =
                             self.state.count_type_visibility.get(&id).unwrap_or(&true);
                         self.state
@@ -238,44 +317,43 @@ impl ToolBackend for Counter {
                             .insert(id, !current_visibility);
                     }
                     CountMessage::SetMode(new_mode) => {
+                        self.annotations.mark_changed();
                         self.state.mode = new_mode;
                     }
-                    CountMessage::SaveCounts(file) => {
-                        if let Err(e) = export_counter_to_xml_file(&self.state, &file) {
-                            self.events.emit(FrontendMessage::error(
-                                "Error saving counts: XML export failed".to_string(),
-                            ));
-                            return Err(anyhow::anyhow!("Error saving counts to file: {e}"));
-                        }
-                        self.events.emit(FrontendMessage::success(
-                            "Counts saved successfully!".to_string(),
-                        ));
-                    }
-                    CountMessage::LoadCounts(file, placement) => match read_marker_file(&file)
-                        .and_then(|marker_file| {
+                    CountMessage::LoadCounts(file, placement, selection) => {
+                        self.annotations.ensure_selection(selection)?;
+                        match read_marker_file(&file).and_then(|marker_file| {
                             marker_file.apply_to_counter_state(&mut self.state, placement)
                         }) {
-                        Ok(()) => {
-                            self.events.emit(FrontendMessage::success(
-                                "Counts loaded successfully!".to_string(),
-                            ));
+                            Ok(()) => {
+                                self.annotations.mark_changed();
+                                self.events.emit(FrontendMessage::success(
+                                    "Counts loaded successfully!".to_string(),
+                                ));
+                            }
+                            Err(e) => {
+                                eprintln!("Failed to load counts from {}: {e}", file.display());
+                                self.events.emit(FrontendMessage::error(format!(
+                                    "Failed to load counts: {e}"
+                                )));
+                            }
                         }
-                        Err(e) => {
-                            eprintln!("Failed to load counts from {}: {e}", file.display());
-                            self.events.emit(FrontendMessage::error(format!(
-                                "Failed to load counts: {e}"
-                            )));
-                        }
-                    },
+                    }
                     CountMessage::CopyToManual => {
+                        self.annotations.ensure_editable()?;
+                        self.annotations.mark_changed();
                         // `len()` collides with existing ids once types have
                         // been deleted; pick the first genuinely free id.
                         let new_key = (0..=u16::MAX)
                             .find(|k| !self.state.count_type_names.contains_key(k))
                             .ok_or_else(|| anyhow!("No count type IDs available"))?;
                         // Automatic counting covers every position, so every position's counts are copied.
-                        for counts in self.state.counts.values_mut() {
-                            counts.manual.insert(new_key, counts.auto.clone());
+                        for (position, counts) in self.annotations.visible.iter() {
+                            self.state
+                                .counts
+                                .get_position_mut(position)
+                                .manual
+                                .insert(new_key, counts.auto.clone());
                         }
                         self.state.count_type_visibility.insert(new_key, true);
                         self.state
@@ -317,7 +395,13 @@ impl ToolBackend for Counter {
                             self.snap_to_reviewed_count()?;
                         }
                     }
-                    CountMessage::DeleteCurrentCount => {
+                    CountMessage::DeleteCurrentCount(target) => {
+                        self.annotations.ensure_selection(target.selection)?;
+                        ensure!(
+                            self.state.active_count_type == Some(target.count_type)
+                                && self.state.review_current_index == target.index,
+                            "The reviewed count changed"
+                        );
                         if let Some(active_count_type) = self.state.active_count_type
                             && let Some(counts) = self
                                 .state
@@ -325,21 +409,12 @@ impl ToolBackend for Counter {
                                 .get_selected_mut()
                                 .manual
                                 .get_mut(&active_count_type)
-                            && !counts.is_empty()
+                            && target.index < counts.len()
                         {
-                            // Clamp instead of the old `index < len` guard: a
-                            // stale cursor (counts trimmed outside review) must
-                            // still delete something, not silently no-op.
-                            let current_index = self
-                                .state
-                                .review_current_index
-                                .min(counts.len().saturating_sub(1));
-                            counts.remove(current_index);
-
+                            counts.remove(target.index);
+                            self.annotations.mark_changed();
                             self.state.review_current_index =
-                                current_index.min(counts.len().saturating_sub(1));
-                            // Deleting the last count leaves nothing to snap to.
-                            self.snap_to_reviewed_count()?;
+                                target.index.min(counts.len().saturating_sub(1));
                         }
                     }
                 }
@@ -356,14 +431,6 @@ impl ToolBackend for Counter {
 
     crate::impl_tool_cache!();
 
-    /// Clear every position's automatic detections, since no channel is left to detect them
-    /// in; manual counts stay.
-    fn clear_processed_results(&mut self) {
-        for counts in self.state.counts.values_mut() {
-            counts.auto.clear();
-        }
-    }
-
     /// Build the canvas overlays for the selected position's counts.
     fn get_overlays(&self, id: strawberry_types::ToolId) -> Option<crate::overlay::ToolOverlay> {
         // Only the overlay is rounded to f32; stored count positions remain exact integers.
@@ -373,63 +440,17 @@ impl ToolBackend for Counter {
 
         let mut elements = Vec::new();
 
-        // Manual counts
-        let manual_counts = self
-            .state
-            .counts
-            .get_selected()
-            .map(|counts| &counts.manual);
-        for (count_type_id, counts) in manual_counts.into_iter().flatten() {
-            let is_visible = self
+        if self.state.active_tool == Some(CounterTool::Review)
+            && self
                 .state
-                .count_type_visibility
-                .get(count_type_id)
-                .unwrap_or(&true);
-            if !*is_visible {
-                continue;
-            }
-
-            let color_index = usize::from(*count_type_id)
-                .checked_rem(CIRCLE_COLORS.len())
-                .unwrap_or_default();
-            let color = CIRCLE_COLORS
-                .get(color_index)
-                .copied()
-                .unwrap_or(CIRCLE_COLORS[0]);
-
-            for (index, count) in counts.iter().enumerate() {
-                let is_selected = self.state.active_tool == Some(CounterTool::Review)
-                    && self.state.active_count_type == Some(*count_type_id)
-                    && index == self.state.review_current_index;
-
-                let circle_color = if is_selected {
-                    RgbaColor::new(255, 213, 0, 255) // Hot yellow for selected
-                } else {
-                    color
-                };
-
-                elements.push(OverlayElement::Circle {
-                    x: count.position.0.to_f32()?,
-                    y: count.position.1.to_f32()?,
-                    radius: 10.0 / 3.0,
-                    color: circle_color,
-                    style: CircleStyle::Border { width: 0.7 },
-                });
-            }
-        }
-
-        // Auto counts
-        if self.state.mode == CounterMode::Auto {
-            let color = CIRCLE_COLORS[0]; // Use first color for auto counts
-            for count in self.state.get_auto_counts() {
-                elements.push(OverlayElement::Circle {
-                    x: count.position.0.to_f32()?,
-                    y: count.position.1.to_f32()?,
-                    radius: 10.0 / 3.0,
-                    color,
-                    style: CircleStyle::Border { width: 0.7 },
-                });
-            }
+                .active_count_type
+                .is_none_or(|kind| self.state.count_type_visibility.get(&kind) != Some(&false))
+            && let Some(count) = self.active_counts().get(self.state.review_current_index)
+        {
+            elements.extend(render_count(
+                count.position,
+                RgbaColor::new(255, 213, 0, 255),
+            ));
         }
 
         // Lasso points (during drag)
@@ -459,6 +480,8 @@ impl Counter {
         let state = CounterState {
             is_enabled: false,
             counts: PerPosition::default(),
+            annotation_read_only: false,
+            annotation_revision: 0,
             shape: Shape::SINGLE_PLANE,
             mode: CounterMode::Manual,
             active_tool: None,
@@ -474,14 +497,25 @@ impl Counter {
             lasso_points: Vec::new(),
             is_lasso_dragging: false,
             overlays_dirty: false,
+            annotations: AnnotationAuthor::default(),
         }
     }
 
-    /// Return the selected position's counts of the active type.
+    /// Return the final layer and its edit permissions for the tool panel.
+    fn get_visible_state(&self) -> CounterState {
+        let mut state = self.state.clone();
+        state.annotation_read_only = self.annotations.read_only;
+        state.annotation_revision = self.annotations.revision;
+        state.counts = self.annotations.visible.clone();
+        state
+    }
+
+    /// Return the visible position's counts of the active type.
     fn active_counts(&self) -> &[CountData] {
         self.state
             .active_count_type
-            .map_or(&[], |id| self.state.get_manual_counts(id))
+            .and_then(|id| self.annotations.visible.get_selected()?.manual.get(&id))
+            .map_or(&[], Vec::as_slice)
     }
 
     /// Delete the active type's counts on the selected position that lie inside a lasso polygon.
@@ -490,6 +524,7 @@ impl Counter {
             && let Some(counts) = self.state.counts.get_selected_mut().manual.get_mut(&id)
         {
             *counts = find_counts_within_polygon(polygon, mem::take(counts));
+            self.annotations.mark_changed();
         }
     }
 

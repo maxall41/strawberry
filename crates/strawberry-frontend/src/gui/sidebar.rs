@@ -7,9 +7,9 @@ use gpui::{
 };
 use rfd::FileDialog;
 use strawberry_types::{
-    BackendToolType, ChannelSelection, ChannelSet, CommandSender, PipelineCommand, PipelineState,
-    ToolChannels, ToolId, ToolSummary, describe_channel, describe_lost_channels,
-    get_tool_instance_labels,
+    AnnotationLayerId, AnnotationLayerKind, BackendToolType, ChannelSelection, ChannelSet,
+    CommandSender, PipelineCommand, PipelineState, ToolChannels, ToolId, ToolSummary,
+    describe_channel, describe_lost_channels, get_tool_instance_labels,
 };
 
 use super::{
@@ -94,6 +94,7 @@ pub struct ToolSidebar {
     scroll: ScrollHandle,
     focus_requested: Option<ToolId>,
     add_menu: Option<gpui::Entity<ToolPicker>>,
+    annotation_picker: Option<AnnotationLayerKind>,
     drag_tool: Option<ToolId>,
     drop_slot: Option<usize>,
     busy_overlay: gpui::Entity<BusyOverlay>,
@@ -128,6 +129,22 @@ impl ToolSidebar {
                             );
                             this.focus_requested = Some(id);
                         }
+                        if let Some(kind) = this.annotation_picker {
+                            let exports = &state.annotation_exports;
+                            let old = &this.state.annotation_exports;
+                            if !exports.is_current
+                                || exports.load_generation != old.load_generation
+                                || exports.tile != old.tile
+                                || exports
+                                    .layers
+                                    .iter()
+                                    .filter(|layer| layer.kind == kind)
+                                    .nth(1)
+                                    .is_none()
+                            {
+                                this.annotation_picker = None;
+                            }
+                        }
                         this.state = state;
                         cx.notify();
                     })
@@ -155,6 +172,7 @@ impl ToolSidebar {
             scroll: ScrollHandle::new(),
             focus_requested: None,
             add_menu: None,
+            annotation_picker: None,
             drag_tool: None,
             drop_slot: None,
             busy_overlay: cx.new(|cx| BusyOverlay::new(true, cx)),
@@ -169,6 +187,7 @@ impl ToolSidebar {
     /// Reveal the sidebar and dismiss its add-tool menu.
     pub fn reveal(&mut self, cx: &mut Context<Self>) {
         self.add_menu = None;
+        self.annotation_picker = None;
         cx.emit(ToolSelected);
         cx.notify();
     }
@@ -272,6 +291,158 @@ impl ToolSidebar {
             }
         })
         .detach();
+    }
+
+    /// Open the only eligible export or show the chooser for this annotation kind.
+    fn choose_annotation_export(
+        &mut self,
+        kind: AnnotationLayerKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut layers = self
+            .state
+            .annotation_exports
+            .layers
+            .iter()
+            .copied()
+            .filter(|layer| layer.kind == kind);
+        let Some(first) = layers.next() else { return };
+        if layers.next().is_none() {
+            self.save_annotation_layer(first, window, cx);
+        } else {
+            self.annotation_picker = (self.annotation_picker != Some(kind)).then_some(kind);
+        }
+        cx.notify();
+    }
+
+    /// Capture the displayed tile and open a file dialog for one output layer.
+    fn save_annotation_layer(
+        &mut self,
+        layer: AnnotationLayerId,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let exports = &self.state.annotation_exports;
+        let tile = exports.tile;
+        let load_generation = exports.load_generation;
+        let sender = self.sender.clone();
+        self.annotation_picker = None;
+        cx.spawn_in(window, async move |_, _| {
+            let file_name = match layer.kind {
+                AnnotationLayerKind::Counts => "counts.xml",
+                AnnotationLayerKind::Traces => "paths.traces",
+            };
+            let dialog = match layer.kind {
+                AnnotationLayerKind::Counts => FileDialog::new().add_filter("XML", &["xml"]),
+                AnnotationLayerKind::Traces => {
+                    FileDialog::new().add_filter("Traces", &["traces", "xml"])
+                }
+            };
+            if let Some(path) = dialog.set_file_name(file_name).save_file() {
+                let (reply, result) = tokio::sync::oneshot::channel();
+                if sender
+                    .send(PipelineCommand::SaveAnnotations {
+                        layer,
+                        tile,
+                        load_generation,
+                        path,
+                        reply,
+                    })
+                    .is_ok()
+                    && let Ok(Err(error)) = result.await
+                {
+                    eprintln!("Annotation export failed: {error}");
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Render the export buttons and a chooser anchored directly above the row.
+    fn render_annotation_exports(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let exports = &self.state.annotation_exports;
+        let buttons = [
+            (AnnotationLayerKind::Counts, "Save Counts"),
+            (AnnotationLayerKind::Traces, "Save Traces"),
+        ];
+        let mut row = div()
+            .relative()
+            .flex_none()
+            .flex()
+            .gap_2()
+            .px_2()
+            .pb_2()
+            .children(
+                buttons
+                    .into_iter()
+                    .filter(|(kind, _)| exports.layers.iter().any(|layer| layer.kind == *kind))
+                    .map(|(kind, label)| {
+                        Button::new(label)
+                            .compact()
+                            .flex_1()
+                            .min_w_0()
+                            .label(label)
+                            .disabled(!exports.is_current)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.choose_annotation_export(kind, window, cx);
+                            }))
+                    }),
+            );
+        if let Some(kind) = self.annotation_picker.filter(|_| exports.is_current) {
+            let labels = get_tool_instance_labels(
+                &self
+                    .state
+                    .tools
+                    .iter()
+                    .map(|tool| tool.kind.clone())
+                    .collect::<Vec<_>>(),
+            );
+            let choices = self
+                .state
+                .tools
+                .iter()
+                .zip(labels)
+                .filter_map(|(tool, label)| {
+                    let layer = AnnotationLayerId {
+                        producer: tool.id,
+                        kind,
+                    };
+                    exports.layers.contains(&layer).then_some((layer, label))
+                });
+            row = row.child(
+                div()
+                    .id("annotation-export-picker")
+                    .absolute()
+                    .bottom_full()
+                    .left_0()
+                    .right_0()
+                    .max_h(px(240.0))
+                    .overflow_y_scroll()
+                    .p_2()
+                    .bg(theme::SURFACE)
+                    .border_1()
+                    .border_color(theme::BORDER_MUTED)
+                    .rounded_md()
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.annotation_picker = None;
+                        cx.notify();
+                    }))
+                    .children(choices.map(|(layer, label)| {
+                        Button::new(("annotation-export-choice", layer.producer.0))
+                            .compact()
+                            .w_full()
+                            .variant(ButtonVariant::Ghost)
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.save_annotation_layer(layer, window, cx);
+                                cx.notify();
+                            }))
+                    })),
+            );
+        }
+        row
     }
 
     /// Update the candidate insertion slot during a tool drag.
@@ -695,6 +866,10 @@ impl Render for ToolSidebar {
                     .children(rows)
                     .child(drop_slot(self.drop_slot == Some(pipeline.len())))
                     .on_drop(cx.listener(|this, _: &DraggedTool, _, cx| this.commit_drop(cx))),
+            )
+            .when(
+                !self.state.annotation_exports.layers.is_empty(),
+                |element| element.child(self.render_annotation_exports(cx)),
             )
             .child(
                 div()

@@ -2,7 +2,7 @@ use anyhow::Result;
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
     CacheSlot, ChannelCaching, ChannelSet, FrontendMessage, ImageCollection, PipelineProgress,
-    ReportPlaneProgress, ToolChannels,
+    ReportPlaneProgress, StageImages, ToolChannels,
 };
 use tokio::sync::broadcast;
 
@@ -113,7 +113,7 @@ impl StageInput {
 /// The result of checking a tool's cache for one stage.
 pub enum CacheLookup {
     /// The stage's finished output, so the tool does not run.
-    Hit(ImageCollection),
+    Hit(StageImages),
     /// Some or all of the output is missing. The tool processes `work`, and its result merges
     /// into `merge_target`: the full collection with any cached channels already merged in.
     Miss {
@@ -134,10 +134,11 @@ impl ToolInstance {
         images: &ImageCollection,
         policy: ChannelLossPolicy,
     ) -> Result<Option<StageInput>> {
+        let shape = images.get_shape();
         let is_enabled = self.backend.is_enabled();
         let input = match &mut self.channels {
             InstanceChannels::Selected { channels, caching } => {
-                channels.record_input_channel_count(images.get_shape().c);
+                channels.record_input_channel_count(shape.c);
                 match policy {
                     ChannelLossPolicy::Deselect => self
                         .newly_lost_channels
@@ -150,9 +151,6 @@ impl ToolInstance {
                 }
                 let processed = channels.get_processed_channels();
                 self.backend.retain_cached_channels(&processed);
-                if processed.is_empty() {
-                    self.backend.clear_processed_results();
-                }
                 StageInput::Selected {
                     images: images.select_channels(&processed)?,
                     channels: processed,
@@ -218,7 +216,10 @@ impl ToolInstance {
                 .backend
                 .valid_cached_output(CacheSlot::Together, input.get_images())
             {
-                Some(output) => CacheLookup::Hit(input.merge_output(merge_target, &output)?),
+                Some(mut output) => {
+                    output.images = input.merge_output(merge_target, &output.images)?;
+                    CacheLookup::Hit(output)
+                }
                 None => CacheLookup::Miss {
                     merge_target,
                     work: input,
@@ -243,12 +244,12 @@ impl ToolInstance {
                 .backend
                 .valid_cached_output(CacheSlot::Channel(channel), &channel_input)
             {
-                Some(output) => merge_target.replace_channels(&single, &output)?,
+                Some(output) => merge_target.replace_channels(&single, &output.images)?,
                 None => missing.extend([channel]),
             }
         }
         if missing.is_empty() {
-            return Ok(CacheLookup::Hit(merge_target));
+            return Ok(CacheLookup::Hit(StageImages::new(merge_target)));
         }
         let work = StageInput::Selected {
             images: images.select_channels(&missing)?,
@@ -270,18 +271,24 @@ impl ToolInstance {
         merge_target: ImageCollection,
         report: ReportPlaneProgress,
         gpu: &GpuImageProcessor,
-    ) -> Result<ImageCollection> {
+    ) -> Result<StageImages> {
         self.discard_replaced_cache_entries(&work);
-        let mut output = work.get_images().clone();
-        let result = self.backend.process(&mut output, report).await;
+        let result = self
+            .backend
+            .process_stage_images(work.get_images().clone(), report)
+            .await;
         self.backend.acknowledge_processed_state();
-        result?;
+        let output = result?;
         // Output computed on a device that was lost may be invalid, so it must not be cached.
         gpu.ensure_device_availability("Complete pipeline stage")?;
         // Merging first checks the output's shape before any of it is cached.
-        let merged = work.merge_output(merge_target, &output)?;
+        let merged = work.merge_output(merge_target, &output.images)?;
+        let derived = output.derived.clone();
         self.store_stage_output(&work, output)?;
-        Ok(merged)
+        Ok(StageImages {
+            images: merged,
+            derived,
+        })
     }
 
     /// Drop the cache entries a run replaces, keeping those of channels that hit, so a failed
@@ -308,7 +315,7 @@ impl ToolInstance {
 
     /// Cache a run's output, splitting it into one entry per channel for tools that cache
     /// channels separately.
-    fn store_stage_output(&mut self, work: &StageInput, output: ImageCollection) -> Result<()> {
+    fn store_stage_output(&mut self, work: &StageInput, output: StageImages) -> Result<()> {
         match work {
             StageInput::Selected {
                 channels,
@@ -322,7 +329,7 @@ impl ToolInstance {
                     self.backend.set_cached_output(
                         CacheSlot::Channel(channel),
                         &images.select_channels(&single)?,
-                        output.select_channels(&single)?,
+                        StageImages::new(output.images.select_channels(&single)?),
                     );
                 }
             }

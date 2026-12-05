@@ -1,30 +1,25 @@
-use crate::tools::{base::ToolEvents, cache::ToolCache};
-use num_traits::ToPrimitive;
+use super::{annotation_author::AnnotationAuthor, base::ToolEvents, cache::ToolCache};
 use strawberry_types::RgbaColor;
 
-use crate::nervetracer::io::{
-    export_nervetracer_to_xml_file, import_nervetracer_from_xml_file_into,
-};
+use crate::{annotations::pixel_center, nervetracer::io::import_nervetracer_from_xml_file_into};
 use std::mem;
 use strawberry_processing::nervetracer::create_path;
 
 use async_trait::async_trait;
 use strawberry_types::{
-    BackendToolType, FrontendMessage, ImageCollection, NerveTracerMessage, NerveTracerState,
-    PipelineObjectMessage, Position, ReportPlaneProgress, Shape, ToolBackend, ToolInput, ToolState,
+    AnnotationLayer, AnnotationRecords, AnnotationView, BackendToolType, FrontendMessage,
+    ImageAnnotations, ImageCollection, NerveTracerMessage, NerveTracerState, PipelineData,
+    PipelineObjectMessage, Position, PositionTraces, ReportPlaneProgress, Shape, ToolBackend,
+    ToolInput, ToolState,
     overlay::{OverlayElement, ToolOverlay},
 };
-
-/// Trace positions are pixel indices; overlays align with the centers of those
-/// pixels. Keep this display offset out of stored and exported path coordinates.
-fn pixel_center((x, y): (u64, u64)) -> Option<(f32, f32)> {
-    Some((x.to_f32()? + 0.5, y.to_f32()? + 0.5))
-}
 
 pub struct NerveTracer {
     pub state: NerveTracerState,
     pub events: ToolEvents,
     pub cache: ToolCache<NerveTracerState>,
+    annotations: AnnotationAuthor<PositionTraces>,
+    committed_input: Option<ImageCollection>,
 }
 
 #[async_trait]
@@ -41,12 +36,48 @@ impl ToolBackend for NerveTracer {
     /// number positions by the new images' shape.
     fn replace_input(&mut self, shape: Shape) {
         self.state.traces.clear();
+        self.annotations = AnnotationAuthor::default();
+        self.committed_input = None;
         self.state.shape = shape;
     }
     /// Trace on, and show the paths of, the given position.
     fn select_position(&mut self, position: Position) {
         self.state.traces.select(position);
+        self.annotations.select_position(position);
     }
+    /// Adopt the final trace layer and retain the CPU images from the successful pass.
+    fn set_annotation_view(&mut self, view: AnnotationView<'_>) {
+        if self
+            .annotations
+            .commit(&mut self.state.traces, &view, |records| match records {
+                AnnotationRecords::Traces(traces) => Some(traces),
+                AnnotationRecords::Counts(_) => None,
+            })
+        {
+            self.cancel_interaction();
+        }
+        self.state.shape = view.input_shape;
+        self.committed_input = self.cache.get_input().cloned();
+    }
+
+    /// Return whether authored trace records need to be published again.
+    fn take_annotation_changes(&mut self) -> bool {
+        self.annotations.take_changes()
+    }
+
+    /// Contribute committed paths and completed draft segments on this stage's input grid.
+    fn process_annotations(
+        &self,
+        data: &mut PipelineData,
+        id: strawberry_types::ToolId,
+        _: Shape,
+        _: &ImageAnnotations,
+    ) {
+        let traces = self.annotations.get_records(data.grid, &self.state.traces);
+        data.annotations
+            .push(AnnotationLayer::new(id, AnnotationRecords::Traces(traces)));
+    }
+
     /// Return whether this tool is enabled.
     fn is_enabled(&self) -> bool {
         self.state.is_enabled
@@ -62,7 +93,7 @@ impl ToolBackend for NerveTracer {
     }
     /// Return a snapshot of the tool settings for subscribers.
     fn get_state(&self) -> ToolState {
-        ToolState::NerveTracerState(self.state.clone())
+        ToolState::NerveTracerState(self.get_visible_state())
     }
 
     /// Remember the images for tracing and keep the traced channel within their channels.
@@ -71,8 +102,7 @@ impl ToolBackend for NerveTracer {
         images: &mut ImageCollection,
         _report_planes: ReportPlaneProgress,
     ) -> anyhow::Result<()> {
-        self.state.shape = images.get_shape();
-        let channels = self.state.shape.c;
+        let channels = images.get_shape().c;
         if self.state.selected_channel >= channels && channels > 0 {
             self.state.selected_channel = channels.saturating_sub(1);
         }
@@ -83,37 +113,54 @@ impl ToolBackend for NerveTracer {
     /// Apply tool commands and canvas input to this instance.
     fn handle_input(&mut self, message: ToolInput) -> anyhow::Result<()> {
         match message {
-            ToolInput::HandleClick(x, y) => self.trace_to_point((x, y)),
+            ToolInput::HandleClick(x, y) => {
+                self.annotations.ensure_editable()?;
+                self.trace_to_point((x, y));
+            }
 
             ToolInput::Message(PipelineObjectMessage::NerveTracerMessage(message)) => match message
             {
-                NerveTracerMessage::CommitCurrentPathSegments() => {
+                NerveTracerMessage::CommitCurrentPathSegments(selection) => {
+                    self.annotations.ensure_selection(selection)?;
+                    self.annotations.mark_changed();
                     let traces = self.state.traces.get_selected_mut();
                     let segments = mem::take(&mut traces.current_path_segments);
                     traces.paths.push(segments);
                 }
-                NerveTracerMessage::DeletePath(id) => {
+                NerveTracerMessage::DeletePath(id, selection) => {
+                    self.annotations.ensure_selection(selection)?;
+                    self.annotations.mark_changed();
                     let paths = &mut self.state.traces.get_selected_mut().paths;
                     if id < paths.len() {
                         paths.remove(id);
                     }
                 }
-                NerveTracerMessage::DeletePathSegmentInCommitedPath(path_id, segment_id) => {
+                NerveTracerMessage::DeletePathSegmentInCommitedPath(
+                    path_id,
+                    segment_id,
+                    selection,
+                ) => {
+                    self.annotations.ensure_selection(selection)?;
+                    self.annotations.mark_changed();
                     if let Some(path) = self.state.traces.get_selected_mut().paths.get_mut(path_id)
                         && segment_id < path.len()
                     {
                         path.remove(segment_id);
                     }
                 }
-                NerveTracerMessage::DeleteUncomittedPathSegment(id) => {
+                NerveTracerMessage::DeleteUncomittedPathSegment(id, selection) => {
+                    self.annotations.ensure_selection(selection)?;
+                    self.annotations.mark_changed();
                     let segments = &mut self.state.traces.get_selected_mut().current_path_segments;
                     if id < segments.len() {
                         segments.remove(id);
                     }
                 }
-                NerveTracerMessage::LoadTraces(path, placement) => {
+                NerveTracerMessage::LoadTraces(path, placement, selection) => {
+                    self.annotations.ensure_selection(selection)?;
                     match import_nervetracer_from_xml_file_into(&path, &mut self.state, placement) {
                         Ok(()) => {
+                            self.annotations.mark_changed();
                             self.events.emit(FrontendMessage::success(
                                 "Traces loaded successfully!".to_string(),
                             ));
@@ -122,22 +169,6 @@ impl ToolBackend for NerveTracer {
                             eprintln!("Failed to load traces from {}: {e}", path.display());
                             self.events.emit(FrontendMessage::error(format!(
                                 "Failed to load traces: {e}"
-                            )));
-                        }
-                    }
-                }
-                NerveTracerMessage::SaveTraces(path) => {
-                    match export_nervetracer_to_xml_file(&self.state, &path, None, None) {
-                        Ok(()) => {
-                            self.events.emit(FrontendMessage::success(format!(
-                                "Traces saved to {}",
-                                path.display()
-                            )));
-                        }
-                        Err(e) => {
-                            eprintln!("Failed to save traces to {}: {e}", path.display());
-                            self.events.emit(FrontendMessage::error(format!(
-                                "Failed to save traces: {e}"
                             )));
                         }
                     }
@@ -171,73 +202,17 @@ impl ToolBackend for NerveTracer {
             return None;
         }
 
-        let mut elements = Vec::new();
-
-        // Color for uncommitted segments (orange/yellow)
-        let uncommitted_color = RgbaColor::new(255, 200, 0, 255);
-        // Color for committed paths (cyan/blue)
-        let committed_color = RgbaColor::new(0, 200, 255, 255);
-        // Color for current points (bright red/pink)
-        let current_point_color = RgbaColor::new(255, 50, 100, 255);
-        let stroke_width = 2.0;
-        let point_radius = 2.0;
-
-        // Draw first point if waiting for second click
-        if let Some((x, y)) = self.state.first_point {
-            let (x, y) = pixel_center((x, y))?;
-            elements.push(OverlayElement::Point {
+        let (x, y) = pixel_center(self.state.first_point?)?;
+        Some(ToolOverlay {
+            tool_id: id,
+            z_order: 50,
+            elements: vec![OverlayElement::Point {
                 x,
                 y,
-                radius: point_radius,
-                color: current_point_color,
-            });
-        }
-
-        // Draw uncommitted segments
-        for segment in self.state.get_current_path_segments() {
-            let points: Vec<(f32, f32)> = segment
-                .iter()
-                .copied()
-                .map(pixel_center)
-                .collect::<Option<Vec<_>>>()?;
-
-            if points.len() >= 2 {
-                elements.push(OverlayElement::Polyline {
-                    points,
-                    color: uncommitted_color,
-                    stroke_width,
-                });
-            }
-        }
-
-        // Draw committed paths
-        for path in self.state.get_paths() {
-            for segment in path {
-                let points: Vec<(f32, f32)> = segment
-                    .iter()
-                    .copied()
-                    .map(pixel_center)
-                    .collect::<Option<Vec<_>>>()?;
-
-                if points.len() >= 2 {
-                    elements.push(OverlayElement::Polyline {
-                        points,
-                        color: committed_color,
-                        stroke_width,
-                    });
-                }
-            }
-        }
-
-        if elements.is_empty() {
-            None
-        } else {
-            Some(ToolOverlay {
-                tool_id: id,
-                z_order: 50,
-                elements,
-            })
-        }
+                radius: 2.0,
+                color: RgbaColor::new(255, 50, 100, 255),
+            }],
+        })
     }
 }
 
@@ -253,7 +228,18 @@ impl NerveTracer {
             cache: ToolCache::new(&state),
             state,
             events,
+            annotations: AnnotationAuthor::default(),
+            committed_input: None,
         }
+    }
+
+    /// Return the final trace layer and its edit permissions for the tool panel.
+    fn get_visible_state(&self) -> NerveTracerState {
+        let mut state = self.state.clone();
+        state.annotation_read_only = self.annotations.read_only;
+        state.annotation_revision = self.annotations.revision;
+        state.traces = self.annotations.visible.clone();
+        state
     }
 
     /// Start a path segment at `point`, or finish the pending one there by tracing the selected
@@ -268,8 +254,8 @@ impl NerveTracer {
             .get_selected_position()
             .with_channel(self.state.selected_channel);
         let Some(image) = self
-            .cache
-            .get_input()
+            .committed_input
+            .as_ref()
             .and_then(|input| input.get_plane(coordinates))
         else {
             return;
@@ -279,6 +265,7 @@ impl NerveTracer {
             return;
         };
         if let Some(segment) = create_path(first, point, image) {
+            self.annotations.mark_changed();
             self.state
                 .traces
                 .get_selected_mut()
