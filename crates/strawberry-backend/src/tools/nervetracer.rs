@@ -45,8 +45,8 @@ impl ToolBackend for NerveTracer {
         self.state.traces.select(position);
         self.annotations.select_position(position);
     }
-    /// Adopt the final trace layer and retain the CPU images from the successful pass.
-    fn set_annotation_view(&mut self, view: AnnotationView<'_>) {
+    /// Adopt the final nerve trace layer produced by the pipeline after a successful pipeline pass.
+    fn adopt_annotation_view(&mut self, view: AnnotationView<'_>) {
         if self
             .annotations
             .commit(&mut self.state.traces, &view, |records| match records {

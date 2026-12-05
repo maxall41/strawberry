@@ -87,8 +87,8 @@ impl ToolBackend for Counter {
         self.annotations.select_position(position);
         self.state.review_current_index = 0;
     }
-    /// Adopt the successful stage geometry and final layer for review.
-    fn set_annotation_view(&mut self, view: AnnotationView<'_>) {
+    /// Adopt the counts shown for review and update their editability status after a successful pipeline pass.
+    fn adopt_annotation_view(&mut self, view: AnnotationView<'_>) {
         if self
             .annotations
             .commit(&mut self.state.counts, &view, |records| match records {

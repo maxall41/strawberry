@@ -140,3 +140,7 @@ Do NOT write custom SVG icons. Use phosphor icons instead: https://phosphoricons
 ## UI Text
 
 Do not add superflous text to the UI describing how the internals of Strawberry function, how to interpret results, or anything else not required to make the UI clear and readable.
+
+## Struct comments
+
+If the fields of a given struct do not have comments, do not add comments to newly added fields. If the fields of a given struct have comments, then all newly added fields should also have comments.

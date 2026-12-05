@@ -20,10 +20,9 @@ pub struct OutputFrame {
     pub shape: Shape,
     pub image: Arc<RgbaImage>,
     pub grid: AnnotationGrid,
-    pub revision: u64,
+    pub process_revision: u64,
     pub annotation_overlays: OverlayCollection,
     pub annotation_layers_for_export: Vec<AnnotationLayerId>,
-    /// False when a failed run left an older result on screen.
     pub is_current: bool,
 }
 

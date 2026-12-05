@@ -240,8 +240,6 @@ where
 /// Values kept separately for each X, Y, Z, T position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PerPosition<T> {
-    // Tool state is cloned for every published snapshot, so the map is shared; each value is
-    // shared too, so editing one position copies only that position's value.
     positions: Arc<BTreeMap<Position, Arc<T>>>,
     selected: Position,
 }
@@ -357,12 +355,10 @@ pub struct CounterState {
     pub is_enabled: bool,
     #[serde(skip)]
     pub counts: PerPosition<PositionCounts>,
-    /// Whether direct editing is disabled for the displayed layer.
     #[serde(skip)]
     pub annotation_read_only: bool,
     #[serde(skip)]
     pub annotation_revision: u64,
-    /// Shape of the images being counted, which numbers count positions in files.
     #[serde(skip)]
     pub shape: Shape,
     pub mode: CounterMode,

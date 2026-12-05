@@ -55,12 +55,14 @@ pub struct Pipeline {
     input_images: ImageCollection,
     /// Captured owner of the current canvas gesture
     gesture_owner: Option<ToolId>,
+    /// Whether overlays are currently dirty and need to be resent to the client.
     overlays_dirty: bool,
     /// Whether the frontend was told a tool is computing an overlay in the background.
     overlay_activity_shown: bool,
     /// Output of the last successful run
     last_output: PipelineData,
-    output_revision: u64,
+    /// Revision value of the latest pipeline output; used to disambiguate annotations between pipeline runs.
+    process_revision: u64,
     /// Plane shown in the viewer; interactive tools edit its position
     view: Coordinates,
     /// The canvas may retain an older successful frame after a failed run.
@@ -140,7 +142,7 @@ impl Pipeline {
             overlays_dirty: true,
             overlay_activity_shown: false,
             last_output: PipelineData::default(),
-            output_revision: 0,
+            process_revision: 0,
             view: Coordinates::default(),
             output_is_current: false,
             gpu: gpu_image_processor.clone(),
@@ -277,10 +279,10 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Adopt the final layers and the geometry on which each producer authored them.
+    /// Commit a `ProcessingPass,` publishing the output frame, updating upstream tool annotation views, and moving to the next revision.
     fn commit_pass(&mut self, pass: ProcessingPass) -> anyhow::Result<()> {
         let revision = self
-            .output_revision
+            .process_revision
             .checked_add(1)
             .context("Output revision exhausted")?;
         if self.last_output.grid != pass.data.grid {
@@ -292,7 +294,7 @@ impl Pipeline {
         for (id, tool) in &mut self.tool_manager.tools {
             if let Some(input) = pass.authoring_inputs.get(id) {
                 let enabled = tool.is_enabled();
-                tool.set_annotation_view(AnnotationView {
+                tool.adopt_annotation_view(AnnotationView {
                     input_grid: input.grid,
                     input_shape: input.shape,
                     output_grid: pass.data.grid,
@@ -302,12 +304,12 @@ impl Pipeline {
                         .annotations
                         .iter()
                         .find(|layer| layer.id.producer == *id),
-                    revision,
+                    process_revision: revision,
                 });
             }
         }
         self.last_output = pass.data;
-        self.output_revision = revision;
+        self.process_revision = revision;
         self.clamp_view();
         self.output_is_current = true;
         self.publish_output_frame()
@@ -356,7 +358,7 @@ impl Pipeline {
             shape: self.last_output.images.get_shape(),
             image: self.get_displayed_image()?,
             grid: self.last_output.grid,
-            revision: self.output_revision,
+            process_revision: self.process_revision,
             annotation_overlays: annotations::render_layers(
                 &self.last_output.annotations,
                 self.view.position(),

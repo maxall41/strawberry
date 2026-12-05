@@ -91,8 +91,8 @@ pub trait ToolBackend: Send + Sync {
     ) {
     }
 
-    /// Adopt the final layer and the input grid recorded by a successful pass.
-    fn set_annotation_view(&mut self, _view: AnnotationView<'_>) {}
+    /// Let this tool adopt the `AnnotationView` produced at the end of the pipeline.
+    fn adopt_annotation_view(&mut self, _view: AnnotationView<'_>) {}
 
     /// Return whether an authoring operation needs to run the annotation pipeline again.
     fn take_annotation_changes(&mut self) -> bool {

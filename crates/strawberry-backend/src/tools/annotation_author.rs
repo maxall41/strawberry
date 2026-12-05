@@ -61,7 +61,7 @@ impl<T: Clone + Default> AnnotationAuthor<T> {
             .unwrap_or_default();
         self.visible.select(selected);
         self.read_only = read_only;
-        self.revision = view.revision;
+        self.revision = view.process_revision;
         self.records_changed = false;
         changed
     }

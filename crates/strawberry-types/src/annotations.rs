@@ -215,7 +215,7 @@ pub struct AnnotationView<'a> {
     pub output_grid: AnnotationGrid,
     pub enabled: bool,
     pub layer: Option<&'a AnnotationLayer>,
-    pub revision: u64,
+    pub process_revision: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
