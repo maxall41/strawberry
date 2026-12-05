@@ -1,6 +1,6 @@
 use super::{
     Compositor, Contrast, Counter, Decomposer, DifferenceOfGaussians, GaussianBlur, Grayscale,
-    LocalMaxima, Morphology, ObjectSizeFilter, RollingBall, Sobel, Threshold, Watershed,
+    LocalMaxima, Morphology, ObjectSizeFilter, RollingBall, Sobel, Threshold, Watershed, ZStack,
     automatic_segmentation::AutomaticSegmentation, base::ToolEvents,
 };
 use crate::utils::pipeline_io::{self, SavedTool};
@@ -243,6 +243,7 @@ impl ToolManager {
             BackendToolType::Sobel => Box::new(Sobel::new(events, gpu).await?),
             BackendToolType::Threshold => Box::new(Threshold::new(events, gpu).await?),
             BackendToolType::Watershed => Box::new(Watershed::new(events, gpu).await?),
+            BackendToolType::ZStack => Box::new(ZStack::new(events, gpu).await?),
         };
         backend.select_position(position);
         let tool_state_sender = watch::channel(backend.get_state()).0;

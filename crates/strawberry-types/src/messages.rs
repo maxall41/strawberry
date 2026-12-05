@@ -4,6 +4,7 @@ use std::sync::Arc;
 use strawberry_processing::local_maxima::ThresholdType;
 use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, InferenceConfig};
 use strawberry_processing::threshold::AutoThresholdMethod;
+use strawberry_processing::z_stack::ZStackMethod;
 
 use super::{
     AnnotationKind, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
@@ -140,6 +141,11 @@ pub enum SobelMessage {
     ToggleThreshold(bool),
 }
 
+#[derive(Debug, Clone)]
+pub enum ZStackMessage {
+    SetMethod(ZStackMethod),
+}
+
 /// How to resolve completed draft segments before saving a trace layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftResolution {
@@ -218,6 +224,7 @@ pub enum PipelineObjectMessage {
     ObjectSizeFilterMessage(ObjectSizeFilterMessage),
     RollingBallMessage(RollingBallMessage),
     SobelMessage(SobelMessage),
+    ZStackMessage(ZStackMessage),
     ThresholdMessage(ThresholdMessage),
     WatershedMessage(WatershedMessage),
 }

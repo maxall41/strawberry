@@ -106,7 +106,7 @@ impl PassProgress {
 /// tool's cache and merge its result back.
 pub enum StageInput {
     /// Every channel, for kinds that take no channel selection; the result replaces the
-    /// collection, so it may change the channel count.
+    /// collection, so it may change the grid shape.
     Whole(ImageCollection),
     /// Selected channels; `channels` names the input channel each lane of `images` came from.
     Selected {

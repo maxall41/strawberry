@@ -27,6 +27,9 @@ pub mod sobel;
 pub mod threshold;
 pub mod tiling;
 pub mod watershed;
+pub mod z_stack;
+
+const IMAGE_WORKGROUP_SIDE: u32 = 8;
 
 pub struct GpuImageProcessor {
     pub(crate) device: wgpu::Device,
@@ -364,7 +367,11 @@ impl GpuImageProcessor {
             });
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, bind_group, &[]);
-            pass.dispatch_workgroups(width.div_ceil(8), height.div_ceil(8), 1);
+            pass.dispatch_workgroups(
+                width.div_ceil(IMAGE_WORKGROUP_SIDE),
+                height.div_ceil(IMAGE_WORKGROUP_SIDE),
+                1,
+            );
             Ok(())
         })
         .await

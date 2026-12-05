@@ -10,7 +10,7 @@ use strawberry_types::{
     CounterState, DecomposerState, DifferenceOfGaussiansState, GaussianBlurState, GrayscaleState,
     ImageCollection, LocalMaximaState, MorphologyState, ObjectSizeFilterState, RgbColor,
     RollingBallState, SegmentationOutputMode, Shape, SobelState, StageOutput, ThresholdState,
-    WatershedState,
+    WatershedState, ZStackState,
 };
 
 pub trait SyncState {
@@ -54,7 +54,8 @@ processing_states!(
     RollingBallState,
     SobelState,
     ThresholdState,
-    WatershedState
+    WatershedState,
+    ZStackState
 );
 
 impl SyncState for CompositorState {

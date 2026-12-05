@@ -19,6 +19,7 @@ use crate::tools::rolling_ball::RollingBallView;
 use crate::tools::sobel::SobelView;
 use crate::tools::threshold::ThresholdView;
 use crate::tools::watershed::WatershedView;
+use crate::tools::z_stack::ZStackView;
 
 actions!([
     Quit,
@@ -49,6 +50,7 @@ actions!([
     AnnotationSettings,
     DecomposerSettings,
     SobelSettings,
+    ZStackSettings,
 ]);
 
 /// The right-aligned text on a palette row: e.g., "Tool" or keyboard shortcut
@@ -250,8 +252,16 @@ pub fn install(
             sidebar,
             SobelSettings,
             BackendToolType::Sobel,
-            tx,
+            tx.clone(),
             SobelView::new,
+        ),
+        register_tool(
+            cx,
+            sidebar,
+            ZStackSettings,
+            BackendToolType::ZStack,
+            tx,
+            ZStackView::new,
         ),
     ];
 

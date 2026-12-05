@@ -1,10 +1,13 @@
 use anyhow::Result;
 use image::RgbaImage;
 
+use super::IMAGE_WORKGROUP_SIDE;
+
 #[derive(Debug, Clone, Copy)]
 pub struct TileConfig {
     pub max_tile_pixels: usize,
     pub overlap: usize,
+    max_tile_side: u32,
 }
 
 impl Default for TileConfig {
@@ -17,12 +20,13 @@ impl Default for TileConfig {
         Self {
             max_tile_pixels: MAX_PIXELS,
             overlap: 16,
+            max_tile_side: u32::MAX,
         }
     }
 }
 
 impl TileConfig {
-    /// Derive tile capacity from the device storage-buffer and allocation limits.
+    /// Derive tile capacity from the device's buffer and per-axis dispatch limits.
     #[must_use]
     pub fn from_limits(limits: &wgpu::Limits) -> Self {
         const BYTES_PER_PIXEL_WORST_CASE: u64 = 8; // vec2<i32> in watershed
@@ -35,7 +39,16 @@ impl TileConfig {
         Self {
             max_tile_pixels: max_pixels,
             overlap: 16,
+            max_tile_side: limits
+                .max_compute_workgroups_per_dimension
+                .saturating_mul(IMAGE_WORKGROUP_SIDE),
         }
+    }
+
+    /// Return whether an image fits the pixel budget independently of its dimensions.
+    fn fits_pixel_budget(&self, width: u32, height: u32) -> bool {
+        let total_pixels = u64::from(width).saturating_mul(u64::from(height));
+        total_pixels <= u64::try_from(self.max_tile_pixels).unwrap_or(u64::MAX)
     }
 }
 
@@ -67,9 +80,7 @@ impl TileGrid {
     /// Partition the image into tile cores with clipped overlapping borders.
     fn calculate_tiles(width: u32, height: u32, config: &TileConfig) -> Vec<TileInfo> {
         let mut tiles = Vec::new();
-        let total_pixels = u64::from(width).saturating_mul(u64::from(height));
-
-        if total_pixels <= u64::try_from(config.max_tile_pixels).unwrap_or(u64::MAX) {
+        if !Self::needs_tiling(width, height, config) {
             tiles.push(TileInfo {
                 x: 0,
                 y: 0,
@@ -83,12 +94,20 @@ impl TileGrid {
             return tiles;
         }
 
-        let ideal_tile_side = u32::try_from(config.max_tile_pixels.isqrt())
-            .unwrap_or(u32::MAX)
-            .max(1);
+        let overlap = u32::try_from(config.overlap).unwrap_or(u32::MAX);
+        let max_core_side = config
+            .max_tile_side
+            .saturating_sub(overlap.saturating_mul(2));
+        let ideal_tile_side = if config.fits_pixel_budget(width, height) {
+            max_core_side
+        } else {
+            u32::try_from(config.max_tile_pixels.isqrt())
+                .unwrap_or(u32::MAX)
+                .min(max_core_side)
+        }
+        .max(1);
         let tile_width = ideal_tile_side.min(width);
         let tile_height = ideal_tile_side.min(height);
-        let overlap = u32::try_from(config.overlap).unwrap_or(u32::MAX);
 
         let mut y = 0;
         while y < height {
@@ -127,11 +146,12 @@ impl TileGrid {
         tiles
     }
 
-    /// Check whether the image pixel count exceeds the configured tile capacity.
+    /// Check whether an image exceeds either the pixel capacity or a dispatch axis limit.
     #[must_use]
     pub fn needs_tiling(width: u32, height: u32, config: &TileConfig) -> bool {
-        let total_pixels = u64::from(width).saturating_mul(u64::from(height));
-        total_pixels > u64::try_from(config.max_tile_pixels).unwrap_or(u64::MAX)
+        width > config.max_tile_side
+            || height > config.max_tile_side
+            || !config.fits_pixel_budget(width, height)
     }
 }
 

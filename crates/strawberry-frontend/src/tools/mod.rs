@@ -19,6 +19,7 @@ pub mod rolling_ball;
 pub mod sobel;
 pub mod threshold;
 pub mod watershed;
+pub mod z_stack;
 
 pub trait FrontendMessageHandler: Sized + 'static {
     type State: Clone + PartialEq + Send + Sync + 'static;

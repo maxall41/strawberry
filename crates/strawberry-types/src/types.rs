@@ -41,6 +41,7 @@ pub enum BackendToolType {
     Threshold,
     Watershed,
     Decomposer,
+    ZStack,
 }
 
 impl BackendToolType {
@@ -63,21 +64,22 @@ impl BackendToolType {
             Self::Threshold => "Threshold",
             Self::Watershed => "Watershed",
             Self::Decomposer => "Decomposer",
+            Self::ZStack => "Z Stack",
         }
     }
 
     /// Return whether this kind takes a channel selection and, if it does, how it caches.
     ///
-    /// The Compositor, Decomposer, and Automatic Segmentation index channels
-    /// themselves, so they receive the whole input. The Counter merges detections across its
-    /// channels, so it caches them together. The other tools process each plane on its own, so
-    /// they cache each channel separately.
+    /// Tools that manage their own channels or change the grid receive the whole input.
+    /// The Counter combines detections across its selected channels. Other filters cache each
+    /// channel separately.
     #[must_use]
     pub const fn get_channel_handling(&self) -> ChannelHandling {
         match self {
-            Self::AutomaticSegmentation | Self::Compositor | Self::Decomposer => {
-                ChannelHandling::WholeInput
-            }
+            Self::AutomaticSegmentation
+            | Self::Compositor
+            | Self::Decomposer
+            | Self::ZStack => ChannelHandling::WholeInput,
             Self::Counter => ChannelHandling::Selected(ChannelCaching::Together),
             Self::Contrast
             | Self::DifferenceOfGaussians
@@ -112,6 +114,7 @@ impl BackendToolType {
             Self::Threshold => "ThresholdState",
             Self::Watershed => "WatershedState",
             Self::Decomposer => "DecomposerState",
+            Self::ZStack => "ZStackState",
         }
     }
 
@@ -134,6 +137,7 @@ impl BackendToolType {
             "SobelState" => Some(Self::Sobel),
             "ThresholdState" => Some(Self::Threshold),
             "WatershedState" => Some(Self::Watershed),
+            "ZStackState" => Some(Self::ZStack),
             _ => None,
         }
     }
