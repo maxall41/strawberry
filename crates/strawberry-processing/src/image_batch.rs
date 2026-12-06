@@ -17,6 +17,9 @@ use crate::{
 // transfers and costs heavier tools memory and pool churn.
 const IMAGES_IN_FLIGHT: usize = 2;
 
+// Set a maximum size for all in flight images.
+const MAX_OVERLAPPED_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+
 /// One tool's GPU work for a single image, recorded so that a stack of images overlaps its
 /// transfers with GPU work.
 pub trait ImageOperation: Sync {
@@ -162,8 +165,7 @@ async fn process_tiles<O: ImageOperation + ?Sized>(
     merge_rgba_tiles(&tiles, width, height)
 }
 
-/// Record and submit the commands for `image`, then read back the oldest queued image once the
-/// queue is full.
+/// Record and submit the commands for `image`, first reading back queued images to make room.
 async fn submit_image<'o, O: ImageOperation + ?Sized>(
     operation: &'o O,
     params: &O::Params,
@@ -172,6 +174,22 @@ async fn submit_image<'o, O: ImageOperation + ?Sized>(
     deliver: &mut (impl FnMut(RgbaImage) + Send),
 ) -> Result<()> {
     let gpu = operation.get_gpu();
+    let (width, height) = image.dimensions();
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(O::BYTES_PER_PIXEL);
+    let limit = if bytes > MAX_OVERLAPPED_IMAGE_BYTES {
+        1
+    } else {
+        IMAGES_IN_FLIGHT
+    };
+    // Read back before encoding so the new image's buffers never coexist with more than
+    // `limit - 1` queued images.
+    while in_flight.len() >= limit
+        && let Some(oldest) = in_flight.pop_front()
+    {
+        deliver(read_image(gpu, oldest).await?);
+    }
     let mut encoder = gpu
         .create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Image Batch Encoder"),
@@ -180,11 +198,6 @@ async fn submit_image<'o, O: ImageOperation + ?Sized>(
     let image = operation.encode_image(params, &mut encoder, image).await?;
     let readback = gpu.submit_for_readback(encoder, &[&image.output]).await?;
     in_flight.push_back(SubmittedImage { image, readback });
-    if in_flight.len() >= IMAGES_IN_FLIGHT
-        && let Some(oldest) = in_flight.pop_front()
-    {
-        deliver(read_image(gpu, oldest).await?);
-    }
     Ok(())
 }
 

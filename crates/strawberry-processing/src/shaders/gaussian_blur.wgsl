@@ -24,7 +24,9 @@ fn unpack_pixel(packed: u32) -> vec4<f32> {
 }
 
 fn pack_pixel(color: vec4<f32>) -> u32 {
-    let bytes = vec4<u32>(clamp(color * 255.0, vec4<f32>(0.0), vec4<f32>(255.0)));
+    // Adding 0.5 before the truncating conversion rounds halves up; plain truncation would turn
+    // 254.99998 into 254.
+    let bytes = vec4<u32>(clamp(color * 255.0 + 0.5, vec4<f32>(0.0), vec4<f32>(255.0)));
     return bytes.x | (bytes.y << 8u) | (bytes.z << 16u) | (bytes.w << 24u);
 }
 
