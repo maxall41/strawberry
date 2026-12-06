@@ -10,7 +10,7 @@ use strawberry_processing::{GpuImageProcessor, contrast::GpuContrast};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, ContrastMessage, ContrastState, ImageCollection, PipelineObjectMessage,
-    PlaneResults, ReportPlaneProgress, ToolBackend, ToolInput, ToolState,
+    PlaneResults, ReportPlaneProgress, StageOutput, ToolBackend, ToolInput, ToolState,
 };
 
 pub struct Contrast {
@@ -37,9 +37,9 @@ impl ToolBackend for Contrast {
     /// Apply the configured contrast adjustment to every input plane.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         let inputs: Vec<_> = images.planes().cloned().collect();
         let mut results = PlaneResults::new(images.planes_mut(), report_planes);
         self.processor
@@ -47,7 +47,8 @@ impl ToolBackend for Contrast {
                 results.store(image);
             })
             .await?;
-        results.finish()
+        results.finish()?;
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

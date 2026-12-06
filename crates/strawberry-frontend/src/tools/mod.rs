@@ -9,18 +9,17 @@ use strawberry_types::ToolState;
 
 pub mod compositor;
 pub mod contrast;
-pub mod counter;
 pub mod decomposer;
 pub mod difference_of_gaussians;
 pub mod gaussian_blur;
 pub mod local_maxima;
 pub mod morphology;
-pub mod nervetracer;
 pub mod object_size_filter;
 pub mod rolling_ball;
 pub mod sobel;
 pub mod threshold;
 pub mod watershed;
+pub mod z_stack;
 
 pub trait FrontendMessageHandler: Sized + 'static {
     type State: Clone + PartialEq + Send + Sync + 'static;
@@ -68,12 +67,10 @@ pub fn spawn_message_processor<V: FrontendMessageHandler>(
                         let mut locked = state
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *locked != new_state {
-                            *locked = new_state.clone();
-                            drop(locked);
-                            view.on_state_changed(&new_state, cx);
-                            cx.notify();
-                        }
+                        *locked = new_state.clone();
+                        drop(locked);
+                        view.on_state_changed(&new_state, cx);
+                        cx.notify();
                     })
                     .is_err()
             {

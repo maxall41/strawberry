@@ -28,7 +28,8 @@ use strawberry_types::{
     BackendToolType, BgraColor, CLASS_PALETTE, ClassId, DatasetImportMode, DatasetOperation,
     FrontendMessage, ImageCollection, MAX_CLASSES, PipelineObjectMessage, PlaneProgress, Position,
     ReportPlaneProgress, RgbaColor, SampleId, SegmentationClass, SegmentationClasses,
-    SegmentationOutputMode, Shape, StrokeId, ToolAssets, ToolBackend, ToolInput, ToolState,
+    SegmentationOutputMode, Shape, StageOutput, StrokeId, ToolAssets, ToolBackend, ToolInput,
+    ToolState,
     overlay::{CircleStyle, OverlayElement, ToolOverlay},
 };
 use tokio::task::spawn_blocking;
@@ -1228,9 +1229,7 @@ impl AutomaticSegmentation {
     fn receive_commands(&mut self, message: ToolInput) -> Result<()> {
         match message {
             ToolInput::Message(PipelineObjectMessage::AutomaticSegmentationMessage(message)) => {
-                if let Err(error) = self.handle(message) {
-                    self.error(&error);
-                }
+                self.handle(message).context("Segmentation")?;
             }
             ToolInput::InteractionStart(x, y)
                 if self.state.is_enabled && self.state.training && !self.importing_dataset() =>
@@ -1290,6 +1289,11 @@ impl AutomaticSegmentation {
 }
 #[async_trait]
 impl ToolBackend for AutomaticSegmentation {
+    /// Report whether training labels currently own canvas input.
+    fn is_labeling(&self) -> bool {
+        self.state.is_enabled && self.state.training
+    }
+
     crate::impl_tool_backend_basics!(AutomaticSegmentation, replace_input);
     /// Serialize the trained model as an optional pipeline asset.
     fn pipeline_assets(&self) -> Result<ToolAssets> {
@@ -1404,19 +1408,19 @@ impl ToolBackend for AutomaticSegmentation {
     }
     /// Return a snapshot of the tool settings for subscribers.
     fn get_state(&self) -> ToolState {
-        ToolState::AutomaticSegmentationState(self.state.clone())
+        ToolState::AutomaticSegmentationState(Box::new(self.state.clone()))
     }
     /// Preview the selected position while training or report progress while segmenting all positions.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> Result<()> {
+    ) -> Result<StageOutput> {
         self.state.channel_count = images.get_shape().c;
         if self.state.selected_channel >= self.state.channel_count {
             self.state.selected_channel = 0;
         }
-        self.cache.remember_input(images);
+        self.cache.remember_input(&images);
         // Prune before any early return so predictions for replaced inputs never keep their
         // images alive.
         let channel = self.state.selected_channel;
@@ -1430,10 +1434,10 @@ impl ToolBackend for AutomaticSegmentation {
             // Training leaves the images unchanged; the preview is predicted in the background.
             self.refresh_prediction_overlay();
             self.overlays_dirty = true;
-            return Ok(());
+            return Ok(StageOutput::new(images));
         }
         let Some(model) = self.model.clone() else {
-            return Ok(());
+            return Ok(StageOutput::new(images));
         };
         self.cache_predictions(images.get_channel_planes(channel), &model, report_planes)
             .await?;
@@ -1445,7 +1449,7 @@ impl ToolBackend for AutomaticSegmentation {
                 .clone();
             *slot = Arc::new(self.render_prediction(&output)?);
         }
-        Ok(())
+        Ok(StageOutput::new(images))
     }
     /// Resume the training preview if the cached output is restored after a bypass.
     fn refresh_after_cache_hit(&mut self) {
@@ -1469,6 +1473,102 @@ impl ToolBackend for AutomaticSegmentation {
     fn replace_input(&mut self, _shape: Shape) {
         self.clear_predictions();
         self.adopt_selected_input();
+    }
+    /// Describe user state that will be discarded if an upstream change alters this stage's input.
+    fn get_input_change_impact(&self) -> Option<String> {
+        let has_strokes = self.state.annotation_count() > 0
+            || self.stroke.is_some()
+            || self.dataset_job.is_some();
+        let has_model = self.model.is_some() || self.training_job.is_some();
+        match (has_strokes, has_model) {
+            (true, true) => Some("training strokes and model".into()),
+            (true, false) => Some("training strokes".into()),
+            (false, true) => Some("model".into()),
+            (false, false) => None,
+        }
+    }
+    /// Discard strokes, samples, dataset status, and model when upstream input changes, keeping
+    /// class definitions and tool settings.
+    fn reset_for_input_change(&mut self) {
+        self.training_job = None;
+        self.state.busy = false;
+        self.invalidate_model();
+        self.reset_dataset_status();
+        self.state.classes = self.state.classes.without_annotations();
+        self.state.erasers.clear();
+        self.state.current_sample = None;
+        self.state.selected_stroke = None;
+        self.state.training = true;
+        self.state.show_overlay = false;
+        self.samples.clear();
+        self.next_stroke_id = 0;
+        self.input = None;
+        self.current = None;
+        self.stroke = None;
+        self.annotation_masks.clear();
+        self.overlays_dirty = true;
+    }
+    /// Report that segmentation only modifies downstream images when running inference with a model.
+    fn modifies_downstream_images(&self) -> bool {
+        !self.state.training && self.model.is_some()
+    }
+    /// Return whether applying `message` would alter the images passed to downstream stages.
+    fn preview_message_affects_downstream_images(
+        &mut self,
+        message: &PipelineObjectMessage,
+    ) -> bool {
+        let PipelineObjectMessage::AutomaticSegmentationMessage(message) = message else {
+            return false;
+        };
+        let importing = self.importing_dataset();
+        match message {
+            AutomaticSegmentationMessage::SetTraining(training) => {
+                !importing
+                    && *training != self.state.training
+                    && (self.model.is_some() || (!*training && self.training_job.is_some()))
+            }
+            AutomaticSegmentationMessage::LoadModel(_) => !importing && !self.state.training,
+            AutomaticSegmentationMessage::TrainModel => {
+                !importing && !self.state.training && self.training_job.is_none()
+            }
+            AutomaticSegmentationMessage::LoadDataset(_, DatasetImportMode::Replace) => {
+                !importing
+                    && !self.state.training
+                    && self.model.is_some()
+                    && self.dataset_job.is_none()
+                    && self.training_job.is_none()
+            }
+            _ if self.state.training || self.model.is_none() => false,
+            AutomaticSegmentationMessage::SetOutputMode(mode) => *mode != self.state.output_mode,
+            AutomaticSegmentationMessage::SetOutputClass(id) => {
+                *id != self.state.output_class
+                    && self.state.classes.contains_key(id)
+                    && self.state.output_mode == SegmentationOutputMode::ClassMask
+            }
+            AutomaticSegmentationMessage::ToggleThreshold(enabled) => {
+                *enabled != self.state.use_threshold
+                    && self.state.output_mode == SegmentationOutputMode::ClassMask
+            }
+            AutomaticSegmentationMessage::SetThreshold(value) => {
+                self.state.use_threshold
+                    && self.state.output_mode == SegmentationOutputMode::ClassMask
+                    && value.is_finite()
+                    && (0.0..=1.0).contains(value)
+                    && value.to_bits() != self.state.threshold_value.to_bits()
+            }
+            AutomaticSegmentationMessage::SelectChannel(channel) => {
+                !importing && *channel != self.state.selected_channel
+            }
+            AutomaticSegmentationMessage::SetClassColor(id, color) => {
+                !importing
+                    && self.state.output_mode == SegmentationOutputMode::ClassColors
+                    && self.state.classes.get(id).is_some_and(|c| c.color != *color)
+            }
+            AutomaticSegmentationMessage::DeleteClass(id) => {
+                !importing && self.state.classes.len() > 2 && self.state.classes.contains_key(id)
+            }
+            _ => false,
+        }
     }
     /// Return whether the overlay preview is being predicted in the background.
     fn has_pending_overlay(&self) -> bool {

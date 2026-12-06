@@ -1,5 +1,5 @@
 use super::file_io::write_artifact;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_value::Value;
 use std::{
@@ -53,31 +53,13 @@ impl LoadedEntry {
     /// Identify the tool kind from the serialized state tag.
     pub fn kind(&self) -> Result<BackendToolType> {
         let Value::Map(variants) = &self.state else {
-            anyhow::bail!("Expected tagged tool state");
+            bail!("Expected tagged tool state");
         };
         ensure!(variants.len() == 1, "Expected one tool state variant");
         let Some(Value::String(tag)) = variants.keys().next() else {
-            anyhow::bail!("Invalid tool state tag");
+            bail!("Invalid tool state tag");
         };
-        Ok(match tag.as_str() {
-            "AutomaticSegmentationState" => BackendToolType::AutomaticSegmentation,
-            "CompositorState" => BackendToolType::Compositor,
-            "ContrastState" => BackendToolType::Contrast,
-            "CounterState" => BackendToolType::Counter,
-            "DecomposerState" => BackendToolType::Decomposer,
-            "DifferenceOfGaussiansState" => BackendToolType::DifferenceOfGaussians,
-            "GaussianBlurState" => BackendToolType::GaussianBlur,
-            "GrayscaleState" => BackendToolType::Grayscale,
-            "LocalMaximaState" => BackendToolType::LocalMaxima,
-            "MorphologyState" => BackendToolType::Morphology,
-            "NerveTracerState" => BackendToolType::NerveTracer,
-            "ObjectSizeFilterState" => BackendToolType::ObjectSizeFilter,
-            "RollingBallState" => BackendToolType::RollingBall,
-            "SobelState" => BackendToolType::Sobel,
-            "ThresholdState" => BackendToolType::Threshold,
-            "WatershedState" => BackendToolType::Watershed,
-            _ => anyhow::bail!("Unknown pipeline tool: {tag}"),
-        })
+        BackendToolType::from_state_tag(tag).ok_or_else(|| anyhow!("Unknown pipeline tool: {tag}"))
     }
 }
 /// Return whether an asset name is safe for a tool archive entry.

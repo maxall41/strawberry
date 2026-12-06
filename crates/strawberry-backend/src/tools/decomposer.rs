@@ -13,8 +13,8 @@ use strawberry_processing::{
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, DecomposerMessage, DecomposerState, FrontendMessage, ImageCollection,
-    PipelineObjectMessage, PlaneProgressExt, ReportPlaneProgress, ToolBackend, ToolInput,
-    ToolState,
+    PipelineObjectMessage, PlaneProgressExt, ReportPlaneProgress, StageOutput, ToolBackend,
+    ToolInput, ToolState,
 };
 
 pub struct Decomposer {
@@ -43,9 +43,9 @@ impl ToolBackend for Decomposer {
     /// ones back into one plane.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         let channel_count = images.get_shape().c;
         if channel_count != 1 {
             let error_msg = format!(
@@ -68,7 +68,7 @@ impl ToolBackend for Decomposer {
                 .collect();
             *image = Arc::new(self.compositer.composite_images(&enabled).await?);
         }
-        Ok(())
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

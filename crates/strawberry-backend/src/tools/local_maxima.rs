@@ -11,7 +11,7 @@ use strawberry_processing::{GpuImageProcessor, local_maxima::GpuLocalMaxima};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, ImageCollection, LocalMaximaMessage, LocalMaximaState, PipelineObjectMessage,
-    PlaneProgressExt, ReportPlaneProgress, ToolBackend, ToolInput, ToolState,
+    PlaneProgressExt, ReportPlaneProgress, StageOutput, ToolBackend, ToolInput, ToolState,
 };
 
 pub struct LocalMaxima {
@@ -38,9 +38,9 @@ impl ToolBackend for LocalMaxima {
     /// Detect local maxima in every input plane using the configured neighborhood.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         for image in images.planes_mut().report_progress(report_planes) {
             *image = Arc::new(
                 self.processor
@@ -53,7 +53,7 @@ impl ToolBackend for LocalMaxima {
                     .await?,
             );
         }
-        Ok(())
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

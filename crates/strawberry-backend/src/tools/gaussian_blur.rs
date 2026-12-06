@@ -10,7 +10,8 @@ use strawberry_processing::{GpuImageProcessor, gaussian_blur::GpuGaussianBlur};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, GaussianBlurMessage, GaussianBlurState, ImageCollection,
-    PipelineObjectMessage, PlaneResults, ReportPlaneProgress, ToolBackend, ToolInput, ToolState,
+    PipelineObjectMessage, PlaneResults, ReportPlaneProgress, StageOutput, ToolBackend, ToolInput,
+    ToolState,
 };
 
 pub struct GaussianBlur {
@@ -37,15 +38,16 @@ impl ToolBackend for GaussianBlur {
     /// Apply the configured Gaussian blur to every input plane.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         let inputs: Vec<_> = images.planes().cloned().collect();
         let mut results = PlaneResults::new(images.planes_mut(), report_planes);
         self.processor
             .apply_blur_to_planes(&inputs, self.state.sigma, |image| results.store(image))
             .await?;
-        results.finish()
+        results.finish()?;
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

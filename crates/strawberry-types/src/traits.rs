@@ -1,11 +1,14 @@
-use anyhow::ensure;
-use async_trait::async_trait;
-use image::RgbaImage;
 use std::{collections::HashMap, sync::Arc};
 
-use crate::{
-    BackendToolType, CacheSlot, ChannelSet, ImageCollection, PersistedState, PipelineObjectMessage,
-    PlaneProgress, Position, Shape, ToolInput, ToolState, overlay::ToolOverlay,
+use anyhow::{Result, bail, ensure};
+use async_trait::async_trait;
+use image::RgbaImage;
+use serde_value::Value;
+
+use super::{
+    AnnotationRecords, BackendToolType, CacheSlot, ChannelSet, FrontendMessage, ImageCollection,
+    InputGeometry, PersistedState, PipelineData, PipelineObjectMessage, PlaneProgress, Position,
+    Shape, StageOutput, ToolId, ToolInput, ToolState, overlay::ToolOverlay,
 };
 
 /// Named files stored alongside a tool's configuration in a pipeline archive.
@@ -107,31 +110,48 @@ impl<'a, I: ExactSizeIterator<Item = &'a mut Arc<RgbaImage>>> PlaneResults<I> {
 /// Trait for image processing tools (backend)
 #[async_trait]
 pub trait ToolBackend: Send + Sync {
-    /// Process the images of the collection in place. Stages that work plane by plane report
-    /// one completed plane per output plane. For tools that take a channel selection, the
-    /// collection may hold only the selected channels.
+    /// Process the images of the collection and return the stage's cacheable output. Stages that
+    /// work plane by plane report one completed plane per output plane. For tools that take a
+    /// channel selection, the collection may hold only the selected channels. Derived annotations
+    /// on `StageOutput` are only retained for `WholeInput` and `ChannelCaching::Together` tools.
+    ///
     /// # Errors
     /// Returns an error if processing fails.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()>;
+    ) -> Result<StageOutput>;
+
+    /// Contribute or transform annotation layers after resolving this stage's image work.
+    fn process_annotations(
+        &self,
+        _data: &mut PipelineData,
+        _id: ToolId,
+        _input: InputGeometry,
+        _derived: Option<Arc<AnnotationRecords>>,
+    ) {
+    }
 
     /// Check if this tool is currently enabled
     fn is_enabled(&self) -> bool;
+
+    /// Return whether this tool is accepting training labels on the canvas.
+    fn is_labeling(&self) -> bool {
+        false
+    }
 
     /// Handle a tool message or canvas interaction.
     ///
     /// # Errors
     /// Returns an error if the input cannot be applied.
-    fn handle_input(&mut self, input: ToolInput) -> anyhow::Result<()>;
+    fn handle_input(&mut self, input: ToolInput) -> Result<()>;
 
     /// Handle a tool message through the tool's input handler.
     ///
     /// # Errors
     /// Returns an error if the input handler cannot apply the message.
-    fn handle_message(&mut self, message: PipelineObjectMessage) -> anyhow::Result<()> {
+    fn handle_message(&mut self, message: PipelineObjectMessage) -> Result<()> {
         self.handle_input(ToolInput::Message(message))
     }
 
@@ -139,7 +159,7 @@ pub trait ToolBackend: Send + Sync {
     ///
     /// # Errors
     /// Returns an error if background work fails or its results cannot be applied.
-    fn poll_background(&mut self) -> anyhow::Result<()> {
+    fn poll_background(&mut self) -> Result<()> {
         Ok(())
     }
     /// Cancel any active canvas interaction owned by this tool.
@@ -156,7 +176,7 @@ pub trait ToolBackend: Send + Sync {
         false
     }
     /// Drain transient events queued by this tool.
-    fn drain_events(&mut self) -> Vec<crate::FrontendMessage>;
+    fn drain_events(&mut self) -> Vec<FrontendMessage>;
 
     /// Reconcile backend mutations against last known pipeline run; returns whether the pipeline needs processing.
     fn reconcile_state(&mut self) -> bool;
@@ -178,34 +198,30 @@ pub trait ToolBackend: Send + Sync {
     /// Returns an error if the wrapper is malformed or fields cannot be deserialized.
     fn load_persisted_state(
         &mut self,
-        loaded_state: serde_value::Value,
+        loaded_state: Value,
         assets: &ToolAssets,
         cli: bool,
-    ) -> anyhow::Result<()> {
-        let serde_value::Value::Map(mut variants) = loaded_state else {
-            anyhow::bail!("Expected an externally tagged tool state");
+    ) -> Result<()> {
+        let Value::Map(variants) = loaded_state else {
+            bail!("Expected an externally tagged tool state");
         };
-        anyhow::ensure!(variants.len() == 1, "Expected one tool state variant");
-        let expected = serde_value::Value::String(format!("{:?}State", self.iam()));
-        let Some(fields) = variants.remove(&expected) else {
-            anyhow::bail!(
-                "Expected {:?}State variant for {:?}",
-                self.iam(),
-                self.iam()
-            );
+        ensure!(variants.len() == 1, "Expected one tool state variant");
+        let kind = self.iam();
+        let Some((Value::String(tag), fields)) = variants.into_iter().next() else {
+            bail!("Expected an externally tagged tool state");
         };
+        ensure!(
+            BackendToolType::from_state_tag(&tag).as_ref() == Some(&kind),
+            "Unexpected persisted state for {}",
+            kind.get_label()
+        );
         self.load_fields(fields, assets, cli)
     }
 
     /// Load concrete settings and embedded files into a detached candidate.
     /// # Errors
     /// Returns an error if settings or assets cannot be loaded.
-    fn load_fields(
-        &mut self,
-        fields: serde_value::Value,
-        _assets: &ToolAssets,
-        _cli: bool,
-    ) -> anyhow::Result<()> {
+    fn load_fields(&mut self, fields: Value, _assets: &ToolAssets, _cli: bool) -> Result<()> {
         let Some(current) = self.persisted_state_mut() else {
             return Ok(());
         };
@@ -215,7 +231,7 @@ pub trait ToolBackend: Send + Sync {
     /// Serialize files that must travel with this tool's saved pipeline settings.
     /// # Errors
     /// Returns an error if an asset cannot be serialized.
-    fn pipeline_assets(&self) -> anyhow::Result<ToolAssets> {
+    fn pipeline_assets(&self) -> Result<ToolAssets> {
         Ok(ToolAssets::new())
     }
 
@@ -229,7 +245,7 @@ pub trait ToolBackend: Send + Sync {
         &self,
         _slot: CacheSlot,
         _input: &ImageCollection,
-    ) -> Option<ImageCollection> {
+    ) -> Option<StageOutput> {
         None
     }
 
@@ -241,7 +257,7 @@ pub trait ToolBackend: Send + Sync {
         &mut self,
         _slot: CacheSlot,
         _input: &ImageCollection,
-        _output: ImageCollection,
+        _output: StageOutput,
     ) {
     }
 
@@ -250,9 +266,6 @@ pub trait ToolBackend: Send + Sync {
 
     /// Keep only the cached results of these channels, discarding every other channel's entry.
     fn retain_cached_channels(&mut self, _channels: &ChannelSet) {}
-
-    /// Drop results derived from processed channels, for when the tool is left with none.
-    fn clear_processed_results(&mut self) {}
 
     /// Invalidate reusable output while retaining input needed for canvas interactions.
     fn invalidate_cached_output(&mut self) {
@@ -266,9 +279,33 @@ pub trait ToolBackend: Send + Sync {
     /// when a new collection is loaded.
     fn replace_input(&mut self, _shape: Shape) {}
 
+    /// Describe user state that will be discarded if this tool's upstream image input changes,
+    /// or `None` when recomputing on a new input discards nothing.
+    fn get_input_change_impact(&self) -> Option<String> {
+        None
+    }
+
+    /// Discard state tied to the previous upstream input after an input change is confirmed.
+    /// The pipeline invalidates this tool's cache after calling this method.
+    fn reset_for_input_change(&mut self) {}
+
+    /// Return whether this stage modifies the images passed to downstream tools when active.
+    fn modifies_downstream_images(&self) -> bool {
+        true
+    }
+
+    /// Return whether applying `message` to this active stage would change the images passed
+    /// to downstream tools.
+    fn preview_message_affects_downstream_images(
+        &mut self,
+        _message: &PipelineObjectMessage,
+    ) -> bool {
+        self.modifies_downstream_images()
+    }
+
     /// Get overlay elements to render on the primary viewer.
     /// Returns None if the tool doesn't produce overlays.
-    fn get_overlays(&self, _id: crate::ToolId) -> Option<ToolOverlay> {
+    fn get_overlays(&self, _id: ToolId) -> Option<ToolOverlay> {
         None
     }
 }

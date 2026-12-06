@@ -679,6 +679,7 @@ impl CliProcessor {
             .send(PipelineCommand::Load {
                 files: image_group.loaded_files.clone(),
                 arrangement: image_group.arrangement.clone(),
+                confirmed_annotations: None,
                 reply,
             })
             .map_err(|e| anyhow!("Failed to send load command for group {group_name}: {e}"))?;
@@ -840,7 +841,7 @@ impl CliProcessor {
                         .filter(|frame| {
                             frame.load_generation == expected_generation && frame.is_current
                         })
-                        .map(|frame| frame.shape);
+                        .map(|frame| frame.geometry.shape);
                     if let Some(shape) = shape {
                         return Ok(shape);
                     }

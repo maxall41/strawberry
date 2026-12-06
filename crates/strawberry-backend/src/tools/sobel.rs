@@ -10,7 +10,7 @@ use strawberry_processing::{GpuImageProcessor, sobel::GpuSobel};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, ImageCollection, PipelineObjectMessage, PlaneResults, ReportPlaneProgress,
-    SobelMessage, SobelState, ToolBackend, ToolInput, ToolState,
+    SobelMessage, SobelState, StageOutput, ToolBackend, ToolInput, ToolState,
 };
 
 pub struct Sobel {
@@ -37,9 +37,9 @@ impl ToolBackend for Sobel {
     /// Apply Sobel edge detection to every input plane.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         let threshold = if self.state.use_threshold {
             Some(self.state.threshold_value)
         } else {
@@ -51,7 +51,8 @@ impl ToolBackend for Sobel {
         self.processor
             .apply_sobel_to_planes(&inputs, threshold, |image| results.store(image))
             .await?;
-        results.finish()
+        results.finish()?;
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

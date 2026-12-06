@@ -15,10 +15,22 @@ use crate::{
 
 // Each queued image holds its own buffers. A third image gains little for tools bound by CPU
 // transfers and costs heavier tools memory and pool churn.
-const IMAGES_IN_FLIGHT: usize = 2;
+pub const IMAGES_IN_FLIGHT: usize = 2;
 
 // Set a maximum size for all in flight images.
 const MAX_OVERLAPPED_IMAGE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Return how many images of `width` × `height` with `bytes_per_pixel` may overlap in flight.
+pub fn get_in_flight_limit(width: u32, height: u32, bytes_per_pixel: u64) -> usize {
+    let bytes = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(bytes_per_pixel);
+    if bytes > MAX_OVERLAPPED_IMAGE_BYTES {
+        1
+    } else {
+        IMAGES_IN_FLIGHT
+    }
+}
 
 /// One tool's GPU work for a single image, recorded so that a stack of images overlaps its
 /// transfers with GPU work.
@@ -175,14 +187,7 @@ async fn submit_image<'o, O: ImageOperation + ?Sized>(
 ) -> Result<()> {
     let gpu = operation.get_gpu();
     let (width, height) = image.dimensions();
-    let bytes = u64::from(width)
-        .saturating_mul(u64::from(height))
-        .saturating_mul(O::BYTES_PER_PIXEL);
-    let limit = if bytes > MAX_OVERLAPPED_IMAGE_BYTES {
-        1
-    } else {
-        IMAGES_IN_FLIGHT
-    };
+    let limit = get_in_flight_limit(width, height, O::BYTES_PER_PIXEL);
     // Read back before encoding so the new image's buffers never coexist with more than
     // `limit - 1` queued images.
     while in_flight.len() >= limit

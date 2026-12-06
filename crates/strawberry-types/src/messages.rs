@@ -4,11 +4,14 @@ use std::sync::Arc;
 use strawberry_processing::local_maxima::ThresholdType;
 use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, InferenceConfig};
 use strawberry_processing::threshold::AutoThresholdMethod;
+use strawberry_processing::z_stack::ZStackMethod;
 
 use super::{
-    AnnotationKind, AnnotationPlacement, BackendToolType, BrushRadius, ClassId, Coordinates,
-    DatasetImportMode, ExportScope, ImageArrangement, ObjectSizeFilterMode, RgbColor,
-    SegmentationOutputMode, Shape, StrokeId, ToolState,
+    AnnotationKind, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
+    AnnotationLoadConfirmation, AnnotationSnapshot, BackendToolType, BrushRadius, CanvasTarget,
+    ClassId, Coordinates, DatasetImportMode, ExportScope, GeneratedLayerTarget, ImageArrangement,
+    InputGeometry, ManualAnnotationTool, ManualLayerTarget, ObjectSizeFilterMode, RgbColor,
+    SegmentationOutputMode, StrokeId, ToolState,
 };
 
 /// The displayed output plane.
@@ -16,10 +19,27 @@ use super::{
 pub struct OutputFrame {
     pub load_generation: u64,
     pub coordinates: Coordinates,
-    pub shape: Shape,
+    pub geometry: InputGeometry,
     pub image: Arc<RgbaImage>,
-    /// False when a failed run left an older result on screen.
+    pub process_revision: u64,
+    pub annotation_input_revision: u64,
+    pub annotations: Arc<AnnotationSnapshot>,
+    pub segmentation_labeling: bool,
     pub is_current: bool,
+}
+
+impl OutputFrame {
+    /// Build the canvas target corresponding to this displayed frame.
+    #[must_use]
+    pub const fn get_canvas_target(&self) -> CanvasTarget {
+        CanvasTarget {
+            load_generation: self.load_generation,
+            grid: self.geometry.grid,
+            coordinates: self.coordinates,
+            process_revision: self.process_revision,
+            annotation_input_revision: self.annotation_input_revision,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -122,37 +142,74 @@ pub enum SobelMessage {
 }
 
 #[derive(Debug, Clone)]
-pub enum NerveTracerMessage {
-    CommitCurrentPathSegments(),
-    DeleteUncomittedPathSegment(usize),
-    DeletePathSegmentInCommitedPath(usize, usize),
-    DeletePath(usize),
-    SaveTraces(PathBuf),
-    LoadTraces(PathBuf, AnnotationPlacement),
-    SelectChannel(usize),
+pub enum ZStackMessage {
+    SetMethod(ZStackMethod),
 }
 
-// Note: counter module types need to be forward-declared since they're in the backend crate
-// We use a placeholder type here that will be resolved when the backend crate depends on this
-#[derive(Debug, Clone)]
-pub enum CountMessage {
-    NewCountType(u16),
+/// How to resolve completed draft segments before saving a trace layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftResolution {
+    RequireResolved,
+    Commit,
+    Discard,
+}
+
+/// Actions on the selected layer or its records on the displayed plane.
+#[derive(Clone, Debug)]
+pub enum AnnotationEdit {
+    AddCountType,
     DeleteCountType(u16),
     ToggleCountTypeVisibility(u16),
-    SetMode(CounterMode),
-    SetActiveCountType(u16),
-    SetActiveTool(Option<CounterTool>),
-    SaveCounts(PathBuf),
-    LoadCounts(PathBuf, AnnotationPlacement),
-    CopyToManual,
-    ReviewNavigatePrevious,
-    ReviewNavigateNext,
-    DeleteCurrentCount,
-    DeletionLasso(Vec<(u64, u64)>),
+    SelectCountType(u16),
+    ReviewCount { type_id: u16, index: usize },
+    NavigateCounts { forward: bool },
+    DeleteCount { type_id: u16, index: usize },
+    CommitPath,
+    DeleteDraft(usize),
+    DeletePath(usize),
+    DeleteSegment { path: usize, segment: usize },
 }
 
-// Import counter types from state module
-use crate::{CounterMode, CounterTool};
+/// Layer and file operations owned by the annotation editor.
+#[derive(Clone, Debug)]
+pub enum AnnotationCommand {
+    SetMode(Option<ManualAnnotationTool>),
+    CreateLayer(AnnotationLayerKind),
+    SelectLayer(AnnotationLayerKey),
+    RenameLayer {
+        target: ManualLayerTarget,
+        name: String,
+    },
+    DeleteLayer {
+        target: ManualLayerTarget,
+    },
+    ToggleVisibility(AnnotationLayerKey),
+    ConvertToManual(GeneratedLayerTarget),
+    Edit {
+        target: AnnotationLayerTarget,
+        edit: AnnotationEdit,
+    },
+    Save {
+        target: AnnotationLayerTarget,
+        path: PathBuf,
+        drafts: DraftResolution,
+    },
+    Load {
+        path: PathBuf,
+    },
+}
+
+impl AnnotationCommand {
+    /// Return the confirmation message shown after a file operation succeeds.
+    #[must_use]
+    pub const fn get_success_message(&self) -> Option<&'static str> {
+        match self {
+            Self::Save { .. } => Some("Annotations saved"),
+            Self::Load { .. } => Some("Annotations loaded"),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum PipelineObjectMessage {
@@ -167,10 +224,9 @@ pub enum PipelineObjectMessage {
     ObjectSizeFilterMessage(ObjectSizeFilterMessage),
     RollingBallMessage(RollingBallMessage),
     SobelMessage(SobelMessage),
+    ZStackMessage(ZStackMessage),
     ThresholdMessage(ThresholdMessage),
     WatershedMessage(WatershedMessage),
-    CountMessage(CountMessage),
-    NerveTracerMessage(NerveTracerMessage),
 }
 
 /// Severity of a `UserFeedback` toast; drives the toast's progress bar color.
@@ -199,6 +255,20 @@ pub struct PlaneProgress {
     pub completed: usize,
     /// Number of planes the stage processes in this run.
     pub total: usize,
+}
+
+/// Describes state a single tool will discard when its upstream input changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResetNotice {
+    pub label: String,
+    pub impact: String,
+}
+
+/// Requests user confirmation before an edit resets input-dependent downstream tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputChangeConfirmation {
+    pub id: u64,
+    pub affected: Vec<ToolResetNotice>,
 }
 
 #[derive(Debug, Clone)]
@@ -253,6 +323,13 @@ pub enum PipelineCommand {
         id: super::ToolId,
         message: PipelineObjectMessage,
     },
+    ResolveInputChange {
+        id: u64,
+        confirmed: bool,
+    },
+    SubscribeInputChange(
+        tokio::sync::oneshot::Sender<tokio::sync::watch::Receiver<Option<InputChangeConfirmation>>>,
+    ),
     SubscribePipeline(
         tokio::sync::oneshot::Sender<tokio::sync::watch::Receiver<super::PipelineState>>,
     ),
@@ -272,6 +349,7 @@ pub enum PipelineCommand {
     Load {
         files: Vec<PathBuf>,
         arrangement: ImageArrangement,
+        confirmed_annotations: Option<AnnotationLoadConfirmation>,
         reply: CommandResult,
     },
     SelectView {
@@ -283,9 +361,14 @@ pub enum PipelineCommand {
         scope: ExportScope,
         reply: CommandResult,
     },
-    HandleClick(u64, u64),
+    Annotations {
+        target: CanvasTarget,
+        command: AnnotationCommand,
+        reply: CommandResult,
+    },
+    HandleClick(u64, u64, CanvasTarget),
     RequestOverlays,
-    InteractionStart(u64, u64),
-    InteractionMove(u64, u64),
-    InteractionEnd,
+    InteractionStart(u64, u64, CanvasTarget),
+    InteractionMove(u64, u64, CanvasTarget),
+    InteractionEnd(CanvasTarget),
 }

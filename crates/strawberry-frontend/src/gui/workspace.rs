@@ -1,6 +1,7 @@
 use gpui::{Pixels, Point, Size, point, px, size};
 
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
+pub const CANVAS_TOOLBAR_WIDTH: f32 = 44.0;
 pub const STATUS_BAR_ROW_HEIGHT: f32 = 36.0;
 pub const STATUS_BAR_PADDING: f32 = 4.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 300.0;
@@ -16,8 +17,16 @@ pub fn status_bar_height(rows: usize) -> f32 {
     rows.mul_add(STATUS_BAR_ROW_HEIGHT, 2.0 * STATUS_BAR_PADDING)
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SidebarTab {
+    #[default]
+    Pipeline,
+    Annotations,
+}
+
 pub struct WorkspaceLayout {
     pub sidebar_visible: bool,
+    pub sidebar_tab: SidebarTab,
     pub sidebar_width: f32,
     pub resizing_sidebar: bool,
     /// Rows of the status bar below the canvas, one per dimension holding several images.
@@ -29,6 +38,7 @@ impl Default for WorkspaceLayout {
     fn default() -> Self {
         Self {
             sidebar_visible: true,
+            sidebar_tab: SidebarTab::Pipeline,
             sidebar_width: 360.0,
             resizing_sidebar: false,
             status_bar_rows: 0,
@@ -45,7 +55,7 @@ impl WorkspaceLayout {
             0.0
         };
         size(
-            px((f32::from(viewport.width) - sidebar).max(1.0)),
+            px((f32::from(viewport.width) - sidebar - CANVAS_TOOLBAR_WIDTH).max(1.0)),
             px((f32::from(viewport.height)
                 - TOOLBAR_HEIGHT
                 - status_bar_height(self.status_bar_rows))
@@ -55,6 +65,9 @@ impl WorkspaceLayout {
 
     /// Return the canvas origin within the workspace.
     pub fn canvas_position(position: Point<Pixels>) -> Point<Pixels> {
-        point(position.x, px(f32::from(position.y) - TOOLBAR_HEIGHT))
+        point(
+            px(f32::from(position.x) - CANVAS_TOOLBAR_WIDTH),
+            px(f32::from(position.y) - TOOLBAR_HEIGHT),
+        )
     }
 }

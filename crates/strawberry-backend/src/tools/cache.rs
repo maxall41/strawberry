@@ -7,10 +7,10 @@ use std::{
 use image::RgbaImage;
 use strawberry_types::{
     AutomaticSegmentationState, CacheSlot, ChannelSet, ClassId, CompositorState, ContrastState,
-    CounterMode, CounterState, DecomposerState, DifferenceOfGaussiansState, GaussianBlurState,
-    GrayscaleState, ImageCollection, LocalMaximaState, MorphologyState, NerveTracerState,
-    ObjectSizeFilterState, RgbColor, RollingBallState, SegmentationOutputMode, Shape, SobelState,
-    ThresholdState, WatershedState,
+    CounterState, DecomposerState, DifferenceOfGaussiansState, GaussianBlurState, GrayscaleState,
+    ImageCollection, LocalMaximaState, MorphologyState, ObjectSizeFilterState, RgbColor,
+    RollingBallState, SegmentationOutputMode, Shape, SobelState, StageOutput, ThresholdState,
+    WatershedState, ZStackState,
 };
 
 pub trait SyncState {
@@ -43,6 +43,7 @@ macro_rules! processing_states {
 }
 processing_states!(
     ContrastState,
+    CounterState,
     DecomposerState,
     DifferenceOfGaussiansState,
     GaussianBlurState,
@@ -53,7 +54,8 @@ processing_states!(
     RollingBallState,
     SobelState,
     ThresholdState,
-    WatershedState
+    WatershedState,
+    ZStackState
 );
 
 impl SyncState for CompositorState {
@@ -65,30 +67,12 @@ impl SyncState for CompositorState {
     }
 }
 
-impl SyncState for CounterState {
-    type Settings = CounterMode;
-
-    /// Capture the mode that determines whether to detect objects.
-    fn capture_settings(&self) -> Self::Settings {
-        self.mode
-    }
-}
-
-impl SyncState for NerveTracerState {
-    type Settings = usize;
-
-    /// Capture the channel used for tracing.
-    fn capture_settings(&self) -> Self::Settings {
-        self.selected_channel
-    }
-}
-
 struct CachedRun<TSettings> {
     settings: TSettings,
     input_shape: Shape,
     // Weak references preserve plane identity without retaining the input pixels.
     input_planes: Vec<Weak<RgbaImage>>,
-    output: ImageCollection,
+    output: StageOutput,
 }
 
 /// Check that the collection still has the same shape and planes at each coordinate.
@@ -187,7 +171,7 @@ impl<TState: SyncState> ToolCache<TState> {
         state: &TState,
         slot: CacheSlot,
         input: &ImageCollection,
-    ) -> Option<ImageCollection> {
+    ) -> Option<StageOutput> {
         let cached = self.get_run(slot)?;
         if state.processing_differs(&cached.settings) || self.input_differs(slot, input) {
             return None;
@@ -202,7 +186,7 @@ impl<TState: SyncState> ToolCache<TState> {
         state: &TState,
         slot: CacheSlot,
         input: &ImageCollection,
-        output: ImageCollection,
+        output: StageOutput,
     ) {
         let run = CachedRun {
             settings: state.capture_settings(),

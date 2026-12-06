@@ -32,12 +32,15 @@ pub mod gaussian_blur;
 pub mod grayscale;
 pub mod local_maxima;
 pub mod morphology;
-pub mod nervetracer;
 pub mod rolling_ball;
+pub mod smart_tracer;
 pub mod sobel;
 pub mod threshold;
 pub mod tiling;
 pub mod watershed;
+pub mod z_stack;
+
+const IMAGE_WORKGROUP_SIDE: u32 = 8;
 
 /// Number of workgroups a compute dispatch launches along X, Y and Z.
 #[derive(Debug, Clone, Copy)]
@@ -598,8 +601,8 @@ impl GpuImageProcessor {
             pipeline,
             bind_group,
             WorkgroupGrid {
-                x: width.div_ceil(8),
-                y: height.div_ceil(8),
+                x: width.div_ceil(IMAGE_WORKGROUP_SIDE),
+                y: height.div_ceil(IMAGE_WORKGROUP_SIDE),
                 z: 1,
             },
             pass_label,

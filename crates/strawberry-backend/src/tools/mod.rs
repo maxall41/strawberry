@@ -10,12 +10,12 @@ pub mod grayscale;
 pub mod local_maxima;
 pub mod manager;
 pub mod morphology;
-pub mod nervetracer;
 pub mod object_size_filter;
 pub mod rolling_ball;
 pub mod sobel;
 pub mod threshold;
 pub mod watershed;
+mod z_stack;
 // Re-export main backend tool structs (states are in strawberry-types)
 pub use compositor::Compositor;
 pub use contrast::Contrast;
@@ -32,5 +32,6 @@ pub use rolling_ball::RollingBall;
 pub use sobel::Sobel;
 pub use threshold::Threshold;
 pub use watershed::Watershed;
+pub use z_stack::ZStack;
 
 pub mod automatic_segmentation;

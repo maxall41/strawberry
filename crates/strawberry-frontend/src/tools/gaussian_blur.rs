@@ -150,7 +150,7 @@ impl FrontendMessageHandler for GaussianBlurView {
     fn on_state_changed(&mut self, new_state: &GaussianBlurState, cx: &mut Context<Self>) {
         if let Some(ref ctrl) = self.sigma_control {
             ctrl.update(cx, |c, cx| {
-                c.value = new_state.sigma;
+                c.set_value(new_state.sigma);
                 cx.notify();
             });
         }

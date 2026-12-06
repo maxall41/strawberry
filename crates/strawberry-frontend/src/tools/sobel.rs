@@ -189,7 +189,7 @@ impl FrontendMessageHandler for SobelView {
     fn on_state_changed(&mut self, new_state: &SobelState, cx: &mut Context<Self>) {
         if let Some(ref ctrl) = self.threshold_control {
             ctrl.update(cx, |c, cx| {
-                c.value = new_state.threshold_value;
+                c.set_value(new_state.threshold_value);
                 cx.notify();
             });
         }

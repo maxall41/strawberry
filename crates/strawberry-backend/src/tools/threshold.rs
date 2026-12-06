@@ -10,7 +10,8 @@ use strawberry_processing::{GpuImageProcessor, threshold::GpuThreshold};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, ImageCollection, PipelineObjectMessage, PlaneProgressExt, PlaneResults,
-    ReportPlaneProgress, ThresholdMessage, ThresholdState, ToolBackend, ToolInput, ToolState,
+    ReportPlaneProgress, StageOutput, ThresholdMessage, ThresholdState, ToolBackend, ToolInput,
+    ToolState,
 };
 
 pub struct Threshold {
@@ -37,9 +38,9 @@ impl ToolBackend for Threshold {
     /// Apply the configured thresholding method to every input plane.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         if self.state.auto_threshold {
             for image in images.planes_mut().report_progress(report_planes) {
                 *image = Arc::new(
@@ -48,7 +49,7 @@ impl ToolBackend for Threshold {
                         .await?,
                 );
             }
-            return Ok(());
+            return Ok(StageOutput::new(images));
         }
         let inputs: Vec<_> = images.planes().cloned().collect();
         let mut results = PlaneResults::new(images.planes_mut(), report_planes);
@@ -57,7 +58,8 @@ impl ToolBackend for Threshold {
                 results.store(image);
             })
             .await?;
-        results.finish()
+        results.finish()?;
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

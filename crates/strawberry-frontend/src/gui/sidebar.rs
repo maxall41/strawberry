@@ -240,7 +240,7 @@ impl ToolSidebar {
     }
 
     /// Prompt for a pipeline archive to save or load.
-    fn pipeline_file(save: bool, window: &Window, cx: &Context<Self>) {
+    pub fn pipeline_file(save: bool, window: &Window, cx: &Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let dialog = FileDialog::new().add_filter("Strawberry pipeline", &["sbp"]);
             let file = if save {
@@ -624,46 +624,6 @@ impl Render for ToolSidebar {
             }))
             .bg(theme::WINDOW_BG)
             .text_color(theme::TEXT)
-            .child(
-                div()
-                    .h(px(44.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px_3()
-                    .border_b_1()
-                    .border_color(theme::BORDER_MUTED)
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Pipeline"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(
-                                Button::new("load-pipeline")
-                                    .variant(ButtonVariant::Ghost)
-                                    .compact()
-                                    .label("Load")
-                                    .on_click(cx.listener(|_, _, window, cx| {
-                                        Self::pipeline_file(false, window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("save-pipeline")
-                                    .variant(ButtonVariant::Ghost)
-                                    .compact()
-                                    .label("Save")
-                                    .on_click(cx.listener(|_, _, window, cx| {
-                                        Self::pipeline_file(true, window, cx);
-                                    })),
-                            ),
-                    ),
-            )
             .child(
                 div()
                     .id("pipeline-stack")
