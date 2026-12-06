@@ -1,17 +1,23 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow, ensure};
 use image::RgbaImage;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use std::{borrow::Cow, collections::BinaryHeap};
-use wgpu::PipelineCompilationOptions;
 
 use super::{
-    GpuImageProcessor,
+    GpuImageProcessor, PooledBuffer, ReadbackBuffer, buffer_size, pixel_count,
     tiling::{TileConfig, TileGrid, extract_rgba_tile, merge_rgba_tiles},
 };
 
 const GRAYSCALE_THRESHOLD: f32 = 0.5;
 const IN_QUEUE_MARKER: u32 = u32::MAX;
+
+/// The jump-flood seed buffers store one `vec2<i32>` per pixel, the largest buffers in the watershed.
+const SEED_BYTES_PER_PIXEL: u64 = 8;
+
+/// The smallest tile overlap. Jump flooding can carry a seed across a whole tile, so no overlap
+/// makes tiles exact; this keeps seams as far from tile cores as the overlap every tool once used.
+const MIN_TILE_OVERLAP: usize = 16;
 
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
@@ -24,32 +30,37 @@ struct WatershedUniforms {
 
 /// GPU-accelerated watershed segmentation processor.
 pub struct GpuWatershed {
-    watershed_pipeline: wgpu::ComputePipeline,
-    distance_init_pipeline: wgpu::ComputePipeline,
-    distance_jump_pipeline: wgpu::ComputePipeline,
-    distance_final_pipeline: wgpu::ComputePipeline,
+    peak_pipelines: PeakPipelines,
+    distance_pipelines: DistancePipelines,
     gpu: Arc<GpuImageProcessor>,
+}
+
+/// Pipelines that blur the distance map and mark its local maxima.
+struct PeakPipelines {
+    blur: wgpu::ComputePipeline,
+    peaks: wgpu::ComputePipeline,
+}
+
+/// Jump-flood distance-transform pipelines sharing one bind group layout.
+struct DistancePipelines {
+    init: wgpu::ComputePipeline,
+    jump: wgpu::ComputePipeline,
+    finalize: wgpu::ComputePipeline,
 }
 
 impl GpuWatershed {
     /// # Errors
     /// Returns an error if GPU resources cannot be initialized.
     pub async fn new(gpu: Arc<GpuImageProcessor>) -> Result<Self> {
-        let watershed_pipeline = Self::create_watershed_pipeline(&gpu).await?;
-        let (distance_init_pipeline, distance_jump_pipeline, distance_final_pipeline) =
-            Self::create_distance_pipelines(&gpu).await?;
-
         Ok(Self {
-            watershed_pipeline,
-            distance_init_pipeline,
-            distance_jump_pipeline,
-            distance_final_pipeline,
+            peak_pipelines: Self::create_peak_pipelines(&gpu).await?,
+            distance_pipelines: Self::create_distance_pipelines(&gpu).await?,
             gpu,
         })
     }
 
-    /// Create the GPU pipeline used to locate watershed markers.
-    async fn create_watershed_pipeline(gpu: &GpuImageProcessor) -> Result<wgpu::ComputePipeline> {
+    /// Create the GPU pipelines that blur distances and locate watershed markers.
+    async fn create_peak_pipelines(gpu: &GpuImageProcessor) -> Result<PeakPipelines> {
         let shader = gpu
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Watershed Shader"),
@@ -59,25 +70,23 @@ impl GpuWatershed {
             })
             .await?;
 
-        gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-            label: Some("Watershed Pipeline"),
-            layout: None,
-            module: &shader,
-            entry_point: Some("main"),
-            compilation_options: PipelineCompilationOptions::default(),
-            cache: None,
+        Ok(PeakPipelines {
+            blur: gpu
+                .create_entry_point_pipeline(
+                    &shader,
+                    None,
+                    "blur_distances",
+                    "Watershed Blur Pipeline",
+                )
+                .await?,
+            peaks: gpu
+                .create_entry_point_pipeline(&shader, None, "find_peaks", "Watershed Peak Pipeline")
+                .await?,
         })
-        .await
     }
 
     /// Create the initialization, propagation, and output pipelines for distance transforms.
-    async fn create_distance_pipelines(
-        gpu: &GpuImageProcessor,
-    ) -> Result<(
-        wgpu::ComputePipeline,
-        wgpu::ComputePipeline,
-        wgpu::ComputePipeline,
-    )> {
+    async fn create_distance_pipelines(gpu: &GpuImageProcessor) -> Result<DistancePipelines> {
         let shader = gpu
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Distance Transform Shader"),
@@ -87,89 +96,31 @@ impl GpuWatershed {
             })
             .await?;
 
-        let bind_group_layout = gpu
-            .create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("Distance Transform Bind Group Layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 3,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: true },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 4,
-                        visibility: wgpu::ShaderStages::COMPUTE,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Storage { read_only: false },
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                ],
-            })
-            .await?;
-
+        let read_only = wgpu::BufferBindingType::Storage { read_only: true };
+        let writable = wgpu::BufferBindingType::Storage { read_only: false };
         let pipeline_layout = gpu
-            .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("Distance Transform Pipeline Layout"),
-                bind_group_layouts: &[Some(&bind_group_layout)],
-                immediate_size: 0,
-            })
+            .create_buffer_pipeline_layout(
+                "Distance Transform Layout",
+                &[
+                    wgpu::BufferBindingType::Uniform,
+                    read_only,
+                    writable,
+                    read_only,
+                    writable,
+                ],
+            )
             .await?;
 
         let create_pipeline = async |entry_point: &str, label: &str| {
-            gpu.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(label),
-                layout: Some(&pipeline_layout),
-                module: &shader,
-                entry_point: Some(entry_point),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
-            })
-            .await
+            gpu.create_entry_point_pipeline(&shader, Some(&pipeline_layout), entry_point, label)
+                .await
         };
 
-        Ok((
-            create_pipeline("init_seeds", "Distance Init Pipeline").await?,
-            create_pipeline("jump_flood", "Distance Jump Pipeline").await?,
-            create_pipeline("finalize_distances", "Distance Final Pipeline").await?,
-        ))
+        Ok(DistancePipelines {
+            init: create_pipeline("init_seeds", "Distance Init Pipeline").await?,
+            jump: create_pipeline("jump_flood", "Distance Jump Pipeline").await?,
+            finalize: create_pipeline("finalize_distances", "Distance Final Pipeline").await?,
+        })
     }
 
     /// # Errors
@@ -181,14 +132,22 @@ impl GpuWatershed {
         min_distance: u32,
     ) -> Result<RgbaImage> {
         let (width, height) = image.dimensions();
-        let tile_config = TileConfig::from_limits(&self.gpu.device.limits());
+        let tile_grid = TileGrid::new_with_overlap_if_needed(
+            width,
+            height,
+            TileConfig::from_limits(&self.gpu.device.limits(), SEED_BYTES_PER_PIXEL),
+            get_peak_search_reach(sigma, min_distance)?.max(MIN_TILE_OVERLAP),
+        )?;
 
-        if TileGrid::needs_tiling(width, height, &tile_config) {
-            self.apply_watershed_tiled(image, &tile_config, sigma, min_distance)
-                .await
-        } else {
-            self.apply_watershed_single(image, sigma, min_distance)
-                .await
+        match tile_grid {
+            Some(tile_grid) => {
+                self.apply_watershed_tiled(image, &tile_grid, sigma, min_distance)
+                    .await
+            }
+            None => {
+                self.apply_watershed_single(image, sigma, min_distance)
+                    .await
+            }
         }
     }
 
@@ -201,49 +160,23 @@ impl GpuWatershed {
     ) -> Result<RgbaImage> {
         let (width, height) = image.dimensions();
 
-        let binary = Self::to_binary_mask(image);
-        let distance_map = self.gpu_distance_transform(&binary, width, height).await?;
-        let markers = self
-            .find_peaks_gpu(&distance_map, width, height, sigma, min_distance)
+        let mask = Self::to_binary_mask(image);
+        let mut grid = self
+            .build_flood_grid(&mask, width, height, sigma, min_distance)
             .await?;
-        let labels = Self::watershed_transform(
-            &distance_map,
-            &markers,
-            usize::try_from(width)?,
-            usize::try_from(height)?,
-        )?;
-
-        Self::to_rgba_image(&labels, width, height)
-    }
-
-    /// Render nonzero labels as opaque white and watershed boundaries as opaque black.
-    fn to_rgba_image(labels: &[u32], width: u32, height: u32) -> Result<RgbaImage> {
-        anyhow::ensure!(
-            labels.len() == crate::pixel_count(width, height)?,
-            "Label dimensions do not match image"
-        );
-        let mut result = RgbaImage::new(width, height);
-        for (pixel, &label) in result.pixels_mut().zip(labels) {
-            *pixel = if label == 0 {
-                image::Rgba([0, 0, 0, 255])
-            } else {
-                image::Rgba([255, 255, 255, 255])
-            };
-        }
-        Ok(result)
+        grid.flood_basins()?;
+        grid.to_rgba_image()
     }
 
     /// Segment overlapping image tiles and merge their core regions.
     async fn apply_watershed_tiled(
         &self,
         image: &RgbaImage,
-        tile_config: &TileConfig,
+        tile_grid: &TileGrid,
         sigma: f32,
         min_distance: u32,
     ) -> Result<RgbaImage> {
         let (full_width, full_height) = image.dimensions();
-        let tile_grid = TileGrid::new(full_width, full_height, tile_config);
-
         let mut processed_tiles = Vec::new();
 
         for tile_info in &tile_grid.tiles {
@@ -257,8 +190,8 @@ impl GpuWatershed {
         merge_rgba_tiles(&processed_tiles, full_width, full_height)
     }
 
-    /// Threshold BGRA luminance into a foreground mask for watershed processing.
-    fn to_binary_mask(image: &RgbaImage) -> Vec<bool> {
+    /// Threshold BGRA luminance into a foreground mask of ones and zeros for the GPU.
+    fn to_binary_mask(image: &RgbaImage) -> Vec<u32> {
         image
             .pixels()
             .map(|pixel| {
@@ -267,37 +200,106 @@ impl GpuWatershed {
                     f32::from(pixel[0]),
                     0.587f32.mul_add(f32::from(pixel[1]), 0.299 * f32::from(pixel[2])),
                 ) / 255.0;
-                gray > GRAYSCALE_THRESHOLD
+                u32::from(gray > GRAYSCALE_THRESHOLD)
             })
             .collect()
     }
 
-    /// Compute foreground distances with GPU seed propagation and read back the result.
-    async fn gpu_distance_transform(
+    /// Compute distances and peak markers in one GPU submission, then build the grid that the
+    /// basins flood from them.
+    async fn build_flood_grid(
         &self,
-        binary: &[bool],
+        mask: &[u32],
         width: u32,
         height: u32,
-    ) -> Result<Vec<f32>> {
-        let pixel_count = crate::pixel_count(width, height)?;
-
-        let binary_u32: Vec<u32> = binary.iter().map(|&b| u32::from(b)).collect();
-
-        let buffers = self
-            .create_distance_buffers(&binary_u32, pixel_count)
+        sigma: f32,
+        min_distance: u32,
+    ) -> Result<FloodGrid> {
+        let buffers = self.create_watershed_buffers(mask, width, height).await?;
+        let mut encoder = self
+            .gpu
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Watershed Encoder"),
+            })
             .await?;
 
-        self.run_distance_pass(
-            &self.distance_init_pipeline,
-            &buffers,
+        self.encode_distance_transform(&mut encoder, &buffers)
+            .await?;
+        self.encode_peak_search(&mut encoder, &buffers, sigma, min_distance)
+            .await?;
+
+        let readback = self
+            .gpu
+            .submit_for_readback(encoder, &[&buffers.distance, &buffers.markers])
+            .await?;
+        let [distance_bits, markers] =
+            <[Vec<u32>; 2]>::try_from(self.gpu.read_back_outputs(readback).await?)
+                .map_err(|_| anyhow!("Watershed readback does not hold distances and markers"))?;
+        FloodGrid::from_maps(&distance_bits, &markers, width, height)
+    }
+
+    /// Take the mask, seed, distance, blur, and marker buffers for one image from the pool.
+    async fn create_watershed_buffers(
+        &self,
+        mask: &[u32],
+        width: u32,
+        height: u32,
+    ) -> Result<WatershedBuffers<'_>> {
+        let pixel_count = pixel_count(width, height)?;
+        let seeds_size = buffer_size(pixel_count, SEED_BYTES_PER_PIXEL)?;
+        let plane_size = buffer_size(pixel_count, 4)?;
+        Ok(WatershedBuffers {
+            width,
+            height,
+            binary: self
+                .gpu
+                .create_pooled_buffer_init(
+                    "Binary Buffer",
+                    bytemuck::cast_slice(mask),
+                    wgpu::BufferUsages::STORAGE,
+                )
+                .await?,
+            seeds_a: self
+                .gpu
+                .create_scratch_buffer("Seeds Buffer A", seeds_size)
+                .await?,
+            seeds_b: self
+                .gpu
+                .create_scratch_buffer("Seeds Buffer B", seeds_size)
+                .await?,
+            distance: self
+                .gpu
+                .create_readback_buffer("Distance Buffer", plane_size)
+                .await?,
+            blurred: self
+                .gpu
+                .create_scratch_buffer("Blurred Distance Buffer", plane_size)
+                .await?,
+            markers: self
+                .gpu
+                .create_readback_buffer("Marker Buffer", plane_size)
+                .await?,
+        })
+    }
+
+    /// Encode seed initialization, every jump-flood step, and the final distance conversion.
+    async fn encode_distance_transform(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &WatershedBuffers<'_>,
+    ) -> Result<()> {
+        let pipelines = &self.distance_pipelines;
+        self.encode_distance_pass(
+            encoder,
+            &pipelines.init,
+            buffers,
             &buffers.seeds_b,
             &buffers.seeds_a,
-            (width, height),
             0,
         )
         .await?;
 
-        let max_dimension = width.max(height);
+        let max_dimension = buffers.width.max(buffers.height);
         let mut step_size = max_dimension.next_power_of_two() / 2;
         let mut seeds_are_in_a = true;
 
@@ -307,12 +309,12 @@ impl GpuWatershed {
             } else {
                 (&buffers.seeds_b, &buffers.seeds_a)
             };
-            self.run_distance_pass(
-                &self.distance_jump_pipeline,
-                &buffers,
+            self.encode_distance_pass(
+                encoder,
+                &pipelines.jump,
+                buffers,
                 seeds_input,
                 seeds_output,
-                (width, height),
                 step_size,
             )
             .await?;
@@ -325,80 +327,30 @@ impl GpuWatershed {
         } else {
             (&buffers.seeds_b, &buffers.seeds_a)
         };
-        self.run_distance_pass(
-            &self.distance_final_pipeline,
-            &buffers,
+        self.encode_distance_pass(
+            encoder,
+            &pipelines.finalize,
+            buffers,
             final_seeds,
             scratch_seeds,
-            (width, height),
             0,
         )
-        .await?;
-
-        self.read_distance_results(&buffers.distance, &buffers.staging, pixel_count)
-            .await
+        .await
     }
 
-    /// Allocate mask, seed, distance, and staging buffers for the distance transform.
-    async fn create_distance_buffers(
+    /// Bind distance-transform resources and encode one propagation or conversion pass.
+    async fn encode_distance_pass(
         &self,
-        binary_u32: &[u32],
-        pixel_count: usize,
-    ) -> Result<DistanceBuffers> {
-        let binary_buffer = self
-            .gpu
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Binary Buffer"),
-                contents: bytemuck::cast_slice(binary_u32),
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-            .await?;
-
-        let seeds_a = self
-            .gpu
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Seeds Buffer A"),
-                size: crate::buffer_size(pixel_count, 8)?,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-            .await?;
-
-        let seeds_b = self
-            .gpu
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Seeds Buffer B"),
-                size: crate::buffer_size(pixel_count, 8)?,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-            .await?;
-
-        let distance_buffer = self.gpu.create_output_buffer(pixel_count).await?;
-
-        let staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
-
-        Ok(DistanceBuffers {
-            binary: binary_buffer,
-            seeds_a,
-            seeds_b,
-            distance: distance_buffer,
-            staging: staging_buffer,
-        })
-    }
-
-    /// Bind distance-transform resources and execute one propagation or conversion pass.
-    async fn run_distance_pass(
-        &self,
+        encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::ComputePipeline,
-        buffers: &DistanceBuffers,
+        buffers: &WatershedBuffers<'_>,
         seeds_input: &wgpu::Buffer,
         seeds_output: &wgpu::Buffer,
-        dimensions: (u32, u32),
         step_size: u32,
     ) -> Result<()> {
-        let (width, height) = dimensions;
-        let uniforms = [width, height, step_size, 0];
+        let uniforms = [buffers.width, buffers.height, step_size, 0];
+        // Dropping this before submission is safe: the pool holds back buffers returned while
+        // an encoder is open, so a later pass cannot overwrite this pass's step size.
         let uniform_buffer = self.gpu.create_uniform_buffer(&uniforms).await?;
 
         let bind_group = self
@@ -416,184 +368,176 @@ impl GpuWatershed {
             )
             .await?;
 
-        let mut encoder = self
-            .gpu
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Distance Transform Encoder"),
-            })
-            .await?;
-
         self.gpu
             .dispatch_compute_with_encoder(
-                &mut encoder,
+                encoder,
                 pipeline,
                 &bind_group,
-                width,
-                height,
+                buffers.width,
+                buffers.height,
                 "Distance Transform Pass",
-            )
-            .await?;
-
-        self.gpu.submit(encoder).await
-    }
-
-    /// Read the GPU distance buffer into a vector of floating-point distances.
-    async fn read_distance_results(
-        &self,
-        distance_buffer: &wgpu::Buffer,
-        staging_buffer: &wgpu::Buffer,
-        pixel_count: usize,
-    ) -> Result<Vec<f32>> {
-        self.gpu
-            .read_buffer(
-                distance_buffer,
-                staging_buffer,
-                crate::buffer_size(pixel_count, 4)?,
             )
             .await
     }
 
-    /// Detect watershed markers from the distance map using the GPU peak pipeline.
-    async fn find_peaks_gpu(
+    /// Encode the blur and peak passes that turn the distance map into watershed markers.
+    async fn encode_peak_search(
         &self,
-        distance: &[f32],
-        width: u32,
-        height: u32,
+        encoder: &mut wgpu::CommandEncoder,
+        buffers: &WatershedBuffers<'_>,
         sigma: f32,
         min_distance: u32,
-    ) -> Result<Vec<u32>> {
-        let pixel_count = crate::pixel_count(width, height)?;
-
-        let distance_buffer = self
+    ) -> Result<()> {
+        let uniform_buffer = self
             .gpu
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("Distance Buffer"),
-                contents: bytemuck::cast_slice(distance),
-                usage: wgpu::BufferUsages::STORAGE,
+            .create_uniform_buffer(&WatershedUniforms {
+                width: buffers.width,
+                height: buffers.height,
+                sigma,
+                min_distance,
             })
             .await?;
+        let pipelines = &self.peak_pipelines;
 
-        let output_buffer = self.gpu.create_output_buffer(pixel_count).await?;
-
-        let staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
-
-        let uniforms = WatershedUniforms {
-            width,
-            height,
-            sigma,
-            min_distance,
-        };
-
-        let uniform_buffer = self.gpu.create_uniform_buffer(&uniforms).await?;
-
-        let bind_group = self
+        let blur_bind_group = self
             .gpu
             .create_buffer_bind_group(
-                &self.watershed_pipeline,
-                &[&uniform_buffer, &output_buffer, &distance_buffer],
-                "Watershed Bind Group",
+                &pipelines.blur,
+                &[&uniform_buffer, &buffers.distance, &buffers.blurred],
+                "Watershed Blur Bind Group",
             )
             .await?;
-
-        let mut encoder = self
-            .gpu
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Watershed Encoder"),
-            })
-            .await?;
-
         self.gpu
             .dispatch_compute_with_encoder(
-                &mut encoder,
-                &self.watershed_pipeline,
-                &bind_group,
-                width,
-                height,
-                "Watershed Pass",
+                encoder,
+                &pipelines.blur,
+                &blur_bind_group,
+                buffers.width,
+                buffers.height,
+                "Watershed Blur Pass",
             )
             .await?;
 
+        let peak_bind_group = self
+            .gpu
+            .create_buffer_bind_group(
+                &pipelines.peaks,
+                &[
+                    &uniform_buffer,
+                    &buffers.distance,
+                    &buffers.blurred,
+                    &buffers.markers,
+                ],
+                "Watershed Peak Bind Group",
+            )
+            .await?;
         self.gpu
-            .copy_buffer(
-                &mut encoder,
-                &output_buffer,
-                &staging_buffer,
-                crate::buffer_size(pixel_count, 4)?,
+            .dispatch_compute_with_encoder(
+                encoder,
+                &pipelines.peaks,
+                &peak_bind_group,
+                buffers.width,
+                buffers.height,
+                "Watershed Peak Pass",
             )
-            .await?;
-        self.gpu.submit(encoder).await?;
-        self.gpu.read_mapped_buffer(&staging_buffer).await
+            .await
     }
+}
 
-    /// Flood marker labels by distance priority while preserving boundaries between regions.
-    fn watershed_transform(
-        distance_map: &[f32],
-        local_maxima_points: &[u32],
-        width: usize,
-        height: usize,
-    ) -> Result<Vec<u32>> {
-        let count = width
-            .checked_mul(height)
-            .ok_or_else(|| anyhow::anyhow!("Image dimensions overflow"))?;
-        anyhow::ensure!(
-            distance_map.len() == count && local_maxima_points.len() == count,
-            "Watershed input dimensions do not match"
+/// Return how far from a pixel the peak search reads: the blur radius, then `min_distance` more.
+fn get_peak_search_reach(sigma: f32, min_distance: u32) -> Result<usize> {
+    // The shader's `i32(sigma * 3.0)` truncates, so the radius must too.
+    let blur_radius: usize = num_traits::cast((sigma * 3.0).trunc())
+        .ok_or_else(|| anyhow!("Watershed sigma {sigma} is out of range"))?;
+    Ok(blur_radius.saturating_add(usize::try_from(min_distance)?))
+}
+
+/// Pooled GPU buffers for one image, with the dimensions they were sized for.
+struct WatershedBuffers<'a> {
+    width: u32,
+    height: u32,
+    binary: PooledBuffer<'a>,
+    seeds_a: PooledBuffer<'a>,
+    seeds_b: PooledBuffer<'a>,
+    distance: ReadbackBuffer<'a>,
+    blurred: PooledBuffer<'a>,
+    markers: ReadbackBuffer<'a>,
+}
+
+/// Label and distance of one pixel, stored together because the flood reads both per neighbor.
+#[derive(Debug, Clone, Copy)]
+struct FloodCell {
+    label: u32,
+    distance: f32,
+}
+
+// Border cells look permanently queued, so they are never flooded and never count as a
+// neighboring basin; image pixels then always have eight in-bounds neighbors.
+const BORDER_CELL: FloodCell = FloodCell {
+    label: IN_QUEUE_MARKER,
+    distance: 0.0,
+};
+
+/// Flood state of one image, surrounded by a one-cell border.
+struct FloodGrid {
+    cells: Vec<FloodCell>,
+    width: usize,
+    height: usize,
+}
+
+impl FloodGrid {
+    /// Build the bordered grid from the distance map's f32 bits and the marker map.
+    fn from_maps(distance_bits: &[u32], markers: &[u32], width: u32, height: u32) -> Result<Self> {
+        let pixel_count = pixel_count(width, height)?;
+        ensure!(
+            distance_bits.len() == pixel_count && markers.len() == pixel_count,
+            "Watershed readback does not match image"
         );
-        let mut labels = vec![0u32; count];
-        let mut priority_queue = BinaryHeap::new();
-        let mut age_counter = 0u32;
+        let width = usize::try_from(width)?;
+        let height = usize::try_from(height)?;
+        ensure!(width > 0 && height > 0, "Watershed image is empty");
 
-        for (idx, ((label, &marker), &distance)) in labels
-            .iter_mut()
-            .zip(local_maxima_points)
-            .zip(distance_map)
-            .enumerate()
+        let stride = Self::get_stride(width)?;
+        let cell_count = height
+            .checked_add(2)
+            .and_then(|rows| rows.checked_mul(stride))
+            .ok_or_else(|| anyhow!("Watershed grid size overflow"))?;
+        let mut cells = Vec::with_capacity(cell_count);
+        cells.resize(stride, BORDER_CELL);
+        for (row_bits, row_markers) in distance_bits
+            .chunks_exact(width)
+            .zip(markers.chunks_exact(width))
         {
-            if marker > 0 {
-                *label = marker;
-                priority_queue.push(QueueItem {
-                    value: distance,
-                    age: age_counter,
-                    index: idx,
-                    source: marker,
-                });
-            }
+            cells.push(BORDER_CELL);
+            cells.extend(
+                row_bits
+                    .iter()
+                    .zip(row_markers)
+                    .map(|(&bits, &label)| FloodCell {
+                        label,
+                        distance: f32::from_bits(bits),
+                    }),
+            );
+            cells.push(BORDER_CELL);
         }
-
-        while let Some(current) = priority_queue.pop() {
-            *labels
-                .get_mut(current.index)
-                .ok_or_else(|| anyhow::anyhow!("Invalid watershed queue index"))? = current.source;
-            let is_boundary = Self::neighbor_indices(current.index, width, height)
-                .filter_map(|i| labels.get(i))
-                .any(|&label| label != 0 && label != IN_QUEUE_MARKER && label != current.source);
-            if is_boundary {
-                *labels
-                    .get_mut(current.index)
-                    .ok_or_else(|| anyhow::anyhow!("Invalid watershed queue index"))? = 0;
-            } else {
-                Self::expand_to_neighbors(
-                    &mut labels,
-                    &mut priority_queue,
-                    &mut age_counter,
-                    distance_map,
-                    &current,
-                    width,
-                    height,
-                )?;
-            }
-        }
-        for label in &mut labels {
-            if *label == IN_QUEUE_MARKER {
-                *label = 0;
-            }
-        }
-        Ok(labels)
+        cells.resize(cell_count, BORDER_CELL);
+        Ok(Self {
+            cells,
+            width,
+            height,
+        })
     }
 
-    /// Iterate over valid eight-connected neighbors of a flattened pixel index.
-    fn neighbor_indices(index: usize, width: usize, height: usize) -> impl Iterator<Item = usize> {
-        const OFFSETS: [(isize, isize); 8] = [
+    /// Return the cell count of one grid row: the image width plus both border cells.
+    fn get_stride(width: usize) -> Result<usize> {
+        width
+            .checked_add(2)
+            .ok_or_else(|| anyhow!("Watershed grid size overflow"))
+    }
+
+    /// Return the index offsets of a cell's eight neighbors in raster order.
+    fn get_neighbor_offsets(&self) -> Result<[isize; 8]> {
+        const STEPS: [(isize, isize); 8] = [
             (-1, -1),
             (0, -1),
             (1, -1),
@@ -603,71 +547,127 @@ impl GpuWatershed {
             (0, 1),
             (1, 1),
         ];
-        OFFSETS.into_iter().filter_map(move |(dx, dy)| {
-            let x = index.checked_rem(width)?.checked_add_signed(dx)?;
-            let y = index.checked_div(width)?.checked_add_signed(dy)?;
-            if x < width && y < height {
-                y.checked_mul(width)?.checked_add(x)
-            } else {
-                None
-            }
-        })
+        let stride = isize::try_from(Self::get_stride(self.width)?)?;
+        let mut offsets = [0; 8];
+        for (offset, (dx, dy)) in offsets.iter_mut().zip(STEPS) {
+            *offset = dy
+                .checked_mul(stride)
+                .and_then(|row| row.checked_add(dx))
+                .ok_or_else(|| anyhow!("Watershed grid size overflow"))?;
+        }
+        Ok(offsets)
     }
 
-    /// Queue unlabeled foreground neighbors with the current watershed source label.
-    fn expand_to_neighbors(
-        labels: &mut [u32],
-        priority_queue: &mut BinaryHeap<QueueItem>,
-        age_counter: &mut u32,
-        distance_map: &[f32],
-        current: &QueueItem,
-        width: usize,
-        height: usize,
-    ) -> Result<()> {
-        for index in Self::neighbor_indices(current.index, width, height) {
-            let label = labels
-                .get_mut(index)
-                .ok_or_else(|| anyhow::anyhow!("Invalid watershed neighbor"))?;
-            let &distance = distance_map
-                .get(index)
-                .ok_or_else(|| anyhow::anyhow!("Missing watershed distance"))?;
-            if *label == 0 && distance > 0.0 {
-                *label = IN_QUEUE_MARKER;
-                *age_counter = age_counter
-                    .checked_add(1)
-                    .ok_or_else(|| anyhow::anyhow!("Watershed queue age overflow"))?;
-                priority_queue.push(QueueItem {
-                    value: distance,
-                    age: *age_counter,
+    /// Flood marker labels by distance priority while preserving boundaries between regions.
+    fn flood_basins(&mut self) -> Result<()> {
+        let offsets = self.get_neighbor_offsets()?;
+        let mut age_counter = 0u32;
+        let mut take_next_age = || -> Result<u32> {
+            age_counter = age_counter
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Watershed queue age overflow"))?;
+            Ok(age_counter)
+        };
+
+        let mut priority_queue = BinaryHeap::new();
+        for (index, cell) in self.cells.iter().enumerate() {
+            if cell.label != 0 && cell.label != IN_QUEUE_MARKER {
+                priority_queue.push(QueueItem::new(
+                    cell.distance,
+                    take_next_age()?,
                     index,
-                    source: current.source,
-                });
+                    cell.label,
+                )?);
+            }
+        }
+
+        while let Some(current) = priority_queue.pop() {
+            let index = usize::try_from(current.index)?;
+            // Queued cells are image pixels, so the border keeps every neighbor inside the grid.
+            let neighbors = offsets.map(|offset| index.wrapping_add_signed(offset));
+            let touches_other_basin = self.touches_other_basin(&neighbors, current.source);
+            let cell = self
+                .cells
+                .get_mut(index)
+                .ok_or_else(|| anyhow!("Invalid watershed queue index"))?;
+            if touches_other_basin {
+                cell.label = 0;
+                continue;
+            }
+            cell.label = current.source;
+
+            for neighbor in neighbors {
+                let cell = self
+                    .cells
+                    .get_mut(neighbor)
+                    .ok_or_else(|| anyhow!("Invalid watershed neighbor"))?;
+                if cell.label == 0 && cell.distance > 0.0 {
+                    cell.label = IN_QUEUE_MARKER;
+                    priority_queue.push(QueueItem::new(
+                        cell.distance,
+                        take_next_age()?,
+                        neighbor,
+                        current.source,
+                    )?);
+                }
             }
         }
         Ok(())
     }
+
+    /// Return whether any of the given cells is already settled in a basin other than `source`.
+    fn touches_other_basin(&self, neighbors: &[usize], source: u32) -> bool {
+        neighbors
+            .iter()
+            .filter_map(|&neighbor| self.cells.get(neighbor))
+            .any(|cell| cell.label != 0 && cell.label != IN_QUEUE_MARKER && cell.label != source)
+    }
+
+    /// Render flooded pixels as opaque white and boundaries and background as opaque black.
+    fn to_rgba_image(&self) -> Result<RgbaImage> {
+        let stride = Self::get_stride(self.width)?;
+        let mut result = RgbaImage::new(u32::try_from(self.width)?, u32::try_from(self.height)?);
+        let rows = self.cells.chunks_exact(stride).skip(1);
+        for (pixels, cells) in result.rows_mut().zip(rows) {
+            for (pixel, cell) in pixels.zip(cells.iter().skip(1)) {
+                *pixel = if cell.label == 0 || cell.label == IN_QUEUE_MARKER {
+                    image::Rgba([0, 0, 0, 255])
+                } else {
+                    image::Rgba([255, 255, 255, 255])
+                };
+            }
+        }
+        Ok(result)
+    }
 }
 
-struct DistanceBuffers {
-    binary: wgpu::Buffer,
-    seeds_a: wgpu::Buffer,
-    seeds_b: wgpu::Buffer,
-    distance: wgpu::Buffer,
-    staging: wgpu::Buffer,
-}
-
-#[derive(Debug, Clone)]
+/// Watershed heap entry ordered only by its packed distance and age key.
+#[derive(Debug, Clone, Copy)]
 struct QueueItem {
-    value: f32,
-    age: u32,
-    index: usize,
+    key: u64,
+    index: u32,
     source: u32,
+}
+
+impl QueueItem {
+    /// Pack a distance and insertion age so larger distances, then older entries, pop first.
+    fn new(distance: f32, age: u32, index: usize, source: u32) -> Result<Self> {
+        ensure!(
+            distance.is_finite() && distance > 0.0,
+            "Watershed distance {distance} is not finite and positive"
+        );
+        Ok(Self {
+            key: (u64::from(distance.to_bits()) << 32) | u64::from(!age),
+            index: u32::try_from(index)?,
+            source,
+        })
+    }
 }
 
 impl PartialEq for QueueItem {
     /// Compare queue entries by distance value and insertion age.
     fn eq(&self, other: &Self) -> bool {
-        self.value == other.value && self.age == other.age
+        self.key == other.key
     }
 }
 
@@ -683,9 +683,6 @@ impl PartialOrd for QueueItem {
 impl Ord for QueueItem {
     /// Prioritize larger distance values, breaking ties in favor of older entries.
     fn cmp(&self, other: &Self) -> Ordering {
-        self.value
-            .partial_cmp(&other.value)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| other.age.cmp(&self.age))
+        self.key.cmp(&other.key)
     }
 }

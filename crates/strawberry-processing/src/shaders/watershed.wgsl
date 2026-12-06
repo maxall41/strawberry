@@ -6,8 +6,9 @@ struct WatershedUniforms {
 }
 
 @group(0) @binding(0) var<uniform> uniforms: WatershedUniforms;
-@group(0) @binding(1) var<storage, read_write> output_buffer: array<u32>;
-@group(0) @binding(2) var<storage, read> distance_buffer: array<f32>;
+@group(0) @binding(1) var<storage, read> distance_buffer: array<f32>;
+@group(0) @binding(2) var<storage, read_write> blurred_buffer: array<f32>;
+@group(0) @binding(3) var<storage, read_write> marker_buffer: array<u32>;
 
 // Calculate gaussian weight for given distance and sigma
 fn gaussian_weight(distance: f32, sigma: f32) -> f32 {
@@ -72,7 +73,7 @@ fn blur_distance(x: i32, y: i32, sigma: f32) -> f32 {
     }
 }
 
-// Check if pixel at (x,y) is a local maximum in the distance map
+// Check if pixel at (x,y) is a local maximum of the blurred distance map
 fn is_local_maximum(x: i32, y: i32, center_value: f32) -> bool {
     let min_dist = i32(uniforms.min_distance);
     let width = i32(uniforms.width);
@@ -80,7 +81,6 @@ fn is_local_maximum(x: i32, y: i32, center_value: f32) -> bool {
     let center_index = u32(y) * uniforms.width + u32(x);
     let epsilon = 0.000001;
 
-    // Check neighborhood for any higher values
     for (var dy = -min_dist; dy <= min_dist; dy++) {
         for (var dx = -min_dist; dx <= min_dist; dx++) {
             if (dx == 0 && dy == 0) {
@@ -94,8 +94,8 @@ fn is_local_maximum(x: i32, y: i32, center_value: f32) -> bool {
                 continue;
             }
 
-            // Get blurred distance value at neighbor
-            let neighbor_value = blur_distance(neighbor_x, neighbor_y, uniforms.sigma);
+            let neighbor_index = u32(neighbor_y) * uniforms.width + u32(neighbor_x);
+            let neighbor_value = blurred_buffer[neighbor_index];
 
             if (neighbor_value > center_value + epsilon) {
                 return false;
@@ -103,7 +103,6 @@ fn is_local_maximum(x: i32, y: i32, center_value: f32) -> bool {
 
             // Keep exactly one deterministic marker on a flat maximum. This also
             // suppresses equal-height peaks inside the configured min_distance.
-            let neighbor_index = u32(neighbor_y) * uniforms.width + u32(neighbor_x);
             if (abs(neighbor_value - center_value) <= epsilon && neighbor_index < center_index) {
                 return false;
             }
@@ -113,38 +112,41 @@ fn is_local_maximum(x: i32, y: i32, center_value: f32) -> bool {
     return true;
 }
 
+// Background pixels are blurred too: peak tests compare against background neighbours.
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
+fn blur_distances(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let x = i32(global_id.x);
     let y = i32(global_id.y);
 
-    // Check bounds
+    if (x >= i32(uniforms.width) || y >= i32(uniforms.height)) {
+        return;
+    }
+
+    let index = u32(y * i32(uniforms.width) + x);
+    blurred_buffer[index] = blur_distance(x, y, uniforms.sigma);
+}
+
+@compute @workgroup_size(8, 8)
+fn find_peaks(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let x = i32(global_id.x);
+    let y = i32(global_id.y);
+
     if (x >= i32(uniforms.width) || y >= i32(uniforms.height)) {
         return;
     }
 
     let index = u32(y * i32(uniforms.width) + x);
 
-    // Get the original distance value
-    let original_distance = distance_buffer[index];
-
-    // Skip background pixels (distance = 0)
-    if (original_distance <= 0.0) {
-        output_buffer[index] = 0u;
+    if (distance_buffer[index] <= 0.0) {
+        marker_buffer[index] = 0u;
         return;
     }
 
-    // Get blurred distance value at current position
-    let blurred_distance = blur_distance(x, y, uniforms.sigma);
-
-    // Check if this is a local maximum
-    let is_peak = is_local_maximum(x, y, blurred_distance);
-
-    if (is_peak) {
+    if (is_local_maximum(x, y, blurred_buffer[index])) {
         // A pixel index is already unique and deterministic. The +1 reserves zero
         // for non-markers without introducing hash collisions between basins.
-        output_buffer[index] = index + 1u;
+        marker_buffer[index] = index + 1u;
     } else {
-        output_buffer[index] = 0u;
+        marker_buffer[index] = 0u;
     }
 }

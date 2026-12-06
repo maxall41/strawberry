@@ -1,6 +1,8 @@
 use crate::{
-    GpuImageProcessor,
-    float_filters::{FilterChannel, GpuFloatFilters},
+    GpuImageProcessor, TrackedEncoder,
+    float_filters::{
+        FilterBatch, FilterChannel, GpuFloatFilters, GpuPlane, GpuPlanes, MAX_BATCH_BYTES_PER_PIXEL,
+    },
     pixel_count,
     tiling::{TileConfig, TileGrid, TileInfo, extract_rgba_tile},
 };
@@ -32,6 +34,8 @@ const GAUSSIAN_SIGMA: f32 = 1.0;
 const DOG_SMALL_SIGMA: f32 = 1.0;
 const DOG_LARGE_SIGMA: f32 = 10.0;
 const HESSIAN_SIGMA: f32 = 1.0;
+/// The largest tile core that feature extraction uses, however large a tile the GPU allows.
+const MAX_TILE_CORE_PIXELS: usize = 512 * 512;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[expect(
@@ -444,6 +448,41 @@ pub struct FeatureExtractor {
     filters: GpuFloatFilters,
     config: TileConfig,
 }
+
+/// A channel plane and its Gaussian blurs, so features sharing a sigma blur it only once.
+struct SmoothedPlanes<'a> {
+    source: GpuPlane<'a>,
+    smoothed: Vec<(f32, GpuPlane<'a>)>,
+}
+
+impl<'a> SmoothedPlanes<'a> {
+    /// Start with no blurs of `source`.
+    const fn new(source: GpuPlane<'a>) -> Self {
+        Self {
+            source,
+            smoothed: Vec::new(),
+        }
+    }
+
+    /// Blur the source at `sigma`, encoding the blur on the first request and reusing it after.
+    async fn blur_once(
+        &mut self,
+        batch: &mut FilterBatch<'a, '_>,
+        sigma: f32,
+    ) -> Result<GpuPlane<'a>> {
+        if let Some((_, plane)) = self
+            .smoothed
+            .iter()
+            .find(|(known, _)| known.to_bits() == sigma.to_bits())
+        {
+            return Ok(plane.clone());
+        }
+        let plane = batch.blur_gaussian(&self.source, sigma).await?;
+        self.smoothed.push((sigma, plane.clone()));
+        Ok(plane)
+    }
+}
+
 pub struct FeatureTile {
     pub x: u32,
     pub y: u32,
@@ -664,8 +703,9 @@ fn pixel_coordinates((x, y): (u32, u32), width: u32, offset: usize) -> Result<(u
 }
 
 impl FeatureTile {
-    /// Convert feature planes into per-pixel rows for the tile core.
-    fn from_columns(tile: &TileInfo, columns: &[Vec<f32>]) -> Result<Self> {
+    /// Convert groups of consecutive full-tile feature planes, in column order, into per-pixel
+    /// rows for the tile core.
+    fn from_planes(tile: &TileInfo, plane_groups: &[Vec<f32>]) -> Result<Self> {
         let offset_x = usize::try_from(
             tile.core_x
                 .checked_sub(tile.x)
@@ -693,11 +733,15 @@ impl FeatureTile {
         );
         let tile_pixel_count = pixel_count(tile.width, tile.height)?;
         ensure!(
-            columns
+            plane_groups
                 .iter()
-                .all(|column| column.len() == tile_pixel_count),
+                .all(|planes| planes.len().checked_rem(tile_pixel_count) == Some(0)),
             "Invalid feature plane dimensions"
         );
+        let columns: Vec<_> = plane_groups
+            .iter()
+            .flat_map(|planes| planes.chunks_exact(tile_pixel_count))
+            .collect();
 
         let count = pixel_count(tile.core_width, tile.core_height)?;
         let mut rows: Vec<_> = (0..count)
@@ -728,11 +772,9 @@ impl FeatureExtractor {
     /// # Errors
     /// Returns an error if GPU resources cannot be initialized.
     pub async fn new(gpu: Arc<GpuImageProcessor>) -> Result<Self> {
-        let mut config = TileConfig::from_limits(&gpu.device.limits());
-        config.max_tile_pixels = config.max_tile_pixels.min(512 * 512);
         Ok(Self {
+            config: TileConfig::from_limits(&gpu.device.limits(), MAX_BATCH_BYTES_PER_PIXEL),
             filters: GpuFloatFilters::new(gpu).await?,
-            config,
         })
     }
     /// # Errors
@@ -743,8 +785,8 @@ impl FeatureExtractor {
         features: &FeatureConfig,
     ) -> Result<Vec<TileInfo>> {
         features.validate()?;
-        let mut config = self.config;
-        config.overlap = features.halo()?;
+        let mut config = self.config.reserve_overlap(features.halo()?)?;
+        config.max_tile_pixels = config.max_tile_pixels.min(MAX_TILE_CORE_PIXELS);
         Ok(TileGrid::new(image.width(), image.height(), &config).tiles)
     }
     /// # Errors
@@ -761,13 +803,33 @@ impl FeatureExtractor {
     }
 
     /// Extract features from an already cropped tile, retaining its full-image coordinates.
+    /// Every feature plane stays on the GPU until one readback in column order.
     async fn extract_tile(
         &self,
         input: &image::RgbaImage,
         features: &FeatureConfig,
         tile: &TileInfo,
     ) -> Result<FeatureTile> {
-        let (width, height) = input.dimensions();
+        let gpu = self.filters.get_gpu();
+        let mut encoder = gpu
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("Feature Extraction Encoder"),
+            })
+            .await?;
+        let columns = self.encode_features(&mut encoder, input, features).await?;
+        let outputs: Vec<_> = columns.iter().map(|column| &column.0).collect();
+        let readback = gpu.submit_for_readback(encoder, &outputs).await?;
+        FeatureTile::from_planes(tile, &gpu.read_back_outputs(readback).await?)
+    }
+
+    /// Record the passes that compute every selected feature of `input`, returning the feature
+    /// planes in column order.
+    async fn encode_features<'a>(
+        &'a self,
+        encoder: &mut TrackedEncoder<'a>,
+        input: &image::RgbaImage,
+        features: &FeatureConfig,
+    ) -> Result<Vec<GpuPlanes<'a>>> {
         let channels: &[FilterChannel] = if features.rgb {
             &[
                 FilterChannel::Red,
@@ -777,71 +839,42 @@ impl FeatureExtractor {
         } else {
             &[FilterChannel::Luminance]
         };
-        let mut columns = Vec::with_capacity(features.count());
+        let mut batch = self
+            .filters
+            .begin_batch(encoder, input.width(), input.height())?;
+        let pixels = batch.upload_pixels(input).await?;
+        let mut columns = Vec::new();
         for &channel in channels {
-            let channel_start = columns.len();
-            let plane = self.filters.channel(input, channel).await?;
-            let gaussian = if features.gaussian {
-                Some(
-                    self.filters
-                        .gaussian(width, height, &plane, features.gaussian_sigma)
-                        .await?,
-                )
-            } else {
-                None
-            };
-            let hessian = if features.hessian {
-                let smoothed = match gaussian.as_deref() {
-                    Some(smoothed) if features.gaussian_sigma == HESSIAN_SIGMA => {
-                        Cow::Borrowed(smoothed)
-                    }
-                    _ => Cow::Owned(
-                        self.filters
-                            .gaussian(width, height, &plane, HESSIAN_SIGMA)
-                            .await?,
-                    ),
-                };
-                Some(
-                    self.filters
-                        .hessian_eigenvalues(width, height, &smoothed)
-                        .await?,
-                )
-            } else {
-                None
-            };
-            if let Some(smoothed) = gaussian {
-                columns.push(smoothed);
+            let plane = batch.extract_channel(&pixels, channel).await?;
+            let mut smoothed = SmoothedPlanes::new(plane.clone());
+            columns.push(plane.clone().into());
+            if features.gaussian {
+                let gaussian = smoothed
+                    .blur_once(&mut batch, features.gaussian_sigma)
+                    .await?;
+                columns.push(gaussian.into());
             }
-            if let Some(eigenvalues) = hessian {
-                columns.extend(eigenvalues);
+            if features.hessian {
+                let gaussian = smoothed.blur_once(&mut batch, HESSIAN_SIGMA).await?;
+                columns.push(batch.compute_hessian_eigenvalues(&gaussian).await?);
             }
             if features.sobel {
-                columns.push(self.filters.sobel(width, height, &plane).await?);
+                columns.push(batch.compute_sobel(&plane).await?.into());
             }
             if features.dog {
-                columns.push(
-                    self.filters
-                        .difference_of_gaussians(
-                            width,
-                            height,
-                            &plane,
-                            features.dog_small_sigma,
-                            features.dog_large_sigma,
-                        )
-                        .await?,
-                );
+                let small = smoothed
+                    .blur_once(&mut batch, features.dog_small_sigma)
+                    .await?;
+                let large = smoothed
+                    .blur_once(&mut batch, features.dog_large_sigma)
+                    .await?;
+                columns.push(batch.subtract(&small, &large).await?.into());
             }
             if features.membrane {
-                columns.extend(
-                    self.filters
-                        .membrane_projections(width, height, &plane)
-                        .await?,
-                );
+                columns.push(batch.project_membranes(&plane).await?);
             }
-            // Raw intensity is always first; move it after the filters finish borrowing it.
-            columns.insert(channel_start, plane);
         }
-        FeatureTile::from_columns(tile, &columns)
+        Ok(columns)
     }
 
     /// Extract and concatenate features from each class probability plane for a tile.

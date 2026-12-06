@@ -9,6 +9,24 @@ struct RollingBallUniforms {
 @group(0) @binding(1) var<storage, read_write> output_buffer: array<u32>;
 @group(0) @binding(2) var<storage, read> input_buffer: array<u32>;
 @group(0) @binding(3) var<storage, read_write> eroded_buffer: array<f32>;
+// Ball heights in 8-bit intensity units for offsets (dx, dy) >= 0, row-major
+// with ball_radius + 1 columns.
+@group(0) @binding(4) var<storage, read_write> ball_heights: array<f32>;
+// The largest dx inside the ball for each dy >= 0.
+@group(0) @binding(5) var<storage, read> row_half_widths: array<i32>;
+
+const INV_255: f32 = 1.0 / 255.0;
+// Luminance weights for 8-bit levels, rounded as Metal's fast math folds
+// `luminance(unpack_bgra8(p).rgb)`: each weight times the rounded 1/255.
+const LUMA_RED: f32 = 0.299f * INV_255;
+const LUMA_GREEN: f32 = 0.587f * INV_255;
+const LUMA_BLUE: f32 = 0.114f * INV_255;
+
+// Buffer offsets of rows y - dy and y + dy, clamped to the image.
+struct MirroredRows {
+    upper: i32,
+    lower: i32,
+}
 
 fn unpack_bgra8(packed: u32) -> vec4<f32> {
     let b = f32((packed >> 0u) & 0xFFu) / 255.0;
@@ -30,24 +48,20 @@ fn luminance(color: vec3<f32>) -> f32 {
     return 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
 }
 
-fn clamped_index(x: i32, y: i32) -> u32 {
+// Metal's fast math compiles `luminance(unpack_bgra8(p).rgb) - height` into
+// this fused chain, which subtracts the height before adding any channel.
+// Spelling it out keeps erosion bit-identical to that expression, and is why
+// erosion can't read a precomputed luminance plane.
+fn luminance_minus_height(packed: u32, height: f32) -> f32 {
+    let b = f32((packed >> 0u) & 0xFFu);
+    let g = f32((packed >> 8u) & 0xFFu);
+    let r = f32((packed >> 16u) & 0xFFu);
+    return fma(r, LUMA_RED, fma(g, LUMA_GREEN, fma(b, LUMA_BLUE, -height)));
+}
+
+fn get_mirrored_rows(y: i32, dy: i32) -> MirroredRows {
     let width = i32(uniforms.width);
-    let height = i32(uniforms.height);
-    let clamped_x = clamp(x, 0, width - 1);
-    let clamped_y = clamp(y, 0, height - 1);
-    return u32(clamped_y * width + clamped_x);
-}
-
-fn sample_pixel(x: i32, y: i32) -> vec4<f32> {
-    return unpack_bgra8(input_buffer[clamped_index(x, y)]);
-}
-
-fn sample_luminance(x: i32, y: i32) -> f32 {
-    return luminance(sample_pixel(x, y).rgb);
-}
-
-fn sample_eroded(x: i32, y: i32) -> f32 {
-    return eroded_buffer[clamped_index(x, y)];
+    return MirroredRows(max(y - dy, 0) * width, min(y + dy, i32(uniforms.height) - 1) * width);
 }
 
 // Upper hemisphere in 8-bit intensity units. Together, erosion by this surface
@@ -57,71 +71,114 @@ fn ball_height(dx: i32, dy: i32, radius: i32) -> f32 {
     let fx = f32(dx);
     let fy = f32(dy);
     let fr = f32(radius);
-    return sqrt(max(0.0, fr * fr - fx * fx - fy * fy)) / 255.0;
+    return sqrt(max(0.0, fr * fr - fx * fx - fy * fy));
+}
+
+// The four taps at (x ± dx, y ± dy) share one ball height. Taps on the axes
+// are visited twice, which min and max ignore.
+fn erode_quadrants(rows: MirroredRows, x: i32, dx: i32, heights_start: i32) -> vec4<f32> {
+    let height = ball_heights[heights_start + dx] * INV_255;
+    let left = max(x - dx, 0);
+    let right = min(x + dx, i32(uniforms.width) - 1);
+    return vec4<f32>(
+        luminance_minus_height(input_buffer[rows.upper + left], height),
+        luminance_minus_height(input_buffer[rows.upper + right], height),
+        luminance_minus_height(input_buffer[rows.lower + left], height),
+        luminance_minus_height(input_buffer[rows.lower + right], height),
+    );
+}
+
+// The fused multiply-add matches how fast math compiles `eroded + height / 255.0`.
+fn dilate_quadrants(rows: MirroredRows, x: i32, dx: i32, heights_start: i32) -> vec4<f32> {
+    let height = ball_heights[heights_start + dx];
+    let left = max(x - dx, 0);
+    let right = min(x + dx, i32(uniforms.width) - 1);
+    let eroded = vec4<f32>(
+        eroded_buffer[rows.upper + left],
+        eroded_buffer[rows.upper + right],
+        eroded_buffer[rows.lower + left],
+        eroded_buffer[rows.lower + right],
+    );
+    return fma(vec4<f32>(height), vec4<f32>(INV_255), eroded);
+}
+
+@compute @workgroup_size(8, 8)
+fn ball_heights_pass(@builtin(global_invocation_id) global_id: vec3<u32>) {
+    let radius = i32(uniforms.ball_radius);
+    let dx = i32(global_id.x);
+    let dy = i32(global_id.y);
+    if (dx > radius || dy > radius) {
+        return;
+    }
+    ball_heights[dy * (radius + 1) + dx] = ball_height(dx, dy, radius);
 }
 
 @compute @workgroup_size(8, 8)
 fn erosion_pass(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let x = i32(global_id.x);
     let y = i32(global_id.y);
+    let width = i32(uniforms.width);
 
-    if (x >= i32(uniforms.width) || y >= i32(uniforms.height)) {
+    if (x >= width || y >= i32(uniforms.height)) {
         return;
     }
 
-    let index = u32(y * i32(uniforms.width) + x);
     let radius = i32(uniforms.ball_radius);
-    if (radius <= 0) {
-        eroded_buffer[index] = sample_luminance(x, y);
-        return;
-    }
-
-    let radius_squared = radius * radius;
-    var eroded = 1.0;
-    for (var dy = -radius; dy <= radius; dy++) {
-        for (var dx = -radius; dx <= radius; dx++) {
-            if (dx * dx + dy * dy > radius_squared) {
-                continue;
-            }
-            eroded = min(
-                eroded,
-                sample_luminance(x + dx, y + dy) - ball_height(dx, dy, radius),
-            );
+    var eroded = vec4<f32>(1.0);
+    for (var dy = 0; dy <= radius; dy++) {
+        let rows = get_mirrored_rows(y, dy);
+        let heights_start = dy * (radius + 1);
+        let half_width = row_half_widths[dy];
+        var dx = 0;
+        // Loop overhead costs more than the taps, so unroll four columns.
+        for (; dx + 3 <= half_width; dx += 4) {
+            eroded = min(eroded, erode_quadrants(rows, x, dx, heights_start));
+            eroded = min(eroded, erode_quadrants(rows, x, dx + 1, heights_start));
+            eroded = min(eroded, erode_quadrants(rows, x, dx + 2, heights_start));
+            eroded = min(eroded, erode_quadrants(rows, x, dx + 3, heights_start));
+        }
+        for (; dx <= half_width; dx++) {
+            eroded = min(eroded, erode_quadrants(rows, x, dx, heights_start));
         }
     }
 
-    eroded_buffer[index] = eroded;
+    eroded_buffer[y * width + x] = min(min(eroded.x, eroded.y), min(eroded.z, eroded.w));
 }
 
 @compute @workgroup_size(8, 8)
 fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
     let x = i32(global_id.x);
     let y = i32(global_id.y);
+    let width = i32(uniforms.width);
 
-    if (x >= i32(uniforms.width) || y >= i32(uniforms.height)) {
+    if (x >= width || y >= i32(uniforms.height)) {
         return;
     }
 
-    let original_pixel = sample_pixel(x, y);
+    let index = y * width + x;
+    let original_pixel = unpack_bgra8(input_buffer[index]);
     let original_luma = luminance(original_pixel.rgb);
     let radius = i32(uniforms.ball_radius);
 
     var background_luma = original_luma;
     if (radius > 0) {
-        let radius_squared = radius * radius;
-        background_luma = -1.0;
-        for (var dy = -radius; dy <= radius; dy++) {
-            for (var dx = -radius; dx <= radius; dx++) {
-                if (dx * dx + dy * dy > radius_squared) {
-                    continue;
-                }
-                background_luma = max(
-                    background_luma,
-                    sample_eroded(x + dx, y + dy) + ball_height(dx, dy, radius),
-                );
+        var ball_top = vec4<f32>(-1.0);
+        for (var dy = 0; dy <= radius; dy++) {
+            let rows = get_mirrored_rows(y, dy);
+            let heights_start = dy * (radius + 1);
+            let half_width = row_half_widths[dy];
+            var dx = 0;
+            for (; dx + 3 <= half_width; dx += 4) {
+                ball_top = max(ball_top, dilate_quadrants(rows, x, dx, heights_start));
+                ball_top = max(ball_top, dilate_quadrants(rows, x, dx + 1, heights_start));
+                ball_top = max(ball_top, dilate_quadrants(rows, x, dx + 2, heights_start));
+                ball_top = max(ball_top, dilate_quadrants(rows, x, dx + 3, heights_start));
+            }
+            for (; dx <= half_width; dx++) {
+                ball_top = max(ball_top, dilate_quadrants(rows, x, dx, heights_start));
             }
         }
-        background_luma = clamp(background_luma, 0.0, 1.0);
+        background_luma = clamp(max(max(ball_top.x, ball_top.y), max(ball_top.z, ball_top.w)), 0.0, 1.0);
     }
 
     let corrected_luma = max(0.0, original_luma - background_luma);
@@ -131,6 +188,5 @@ fn main(@builtin(global_invocation_id) global_id: vec3<u32>) {
         output_pixel = vec4<f32>(original_pixel.rgb * scale_factor, original_pixel.a);
     }
 
-    let index = u32(y * i32(uniforms.width) + x);
     output_buffer[index] = pack_bgra8(clamp(output_pixel, vec4<f32>(0.0), vec4<f32>(1.0)));
 }

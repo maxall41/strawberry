@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use image::RgbaImage;
 
 #[derive(Debug, Clone, Copy)]
@@ -7,35 +7,40 @@ pub struct TileConfig {
     pub overlap: usize,
 }
 
-impl Default for TileConfig {
-    /// Set fallback tile capacity for eight-byte pixels and a sixteen-pixel overlap.
-    fn default() -> Self {
-        const FALLBACK_BUFFER_SIZE: usize = 134_217_728; // 128MB fallback
-        const BYTES_PER_PIXEL_WORST_CASE: usize = 8; // vec2<i32> in watershed
-        const MAX_PIXELS: usize = FALLBACK_BUFFER_SIZE / BYTES_PER_PIXEL_WORST_CASE;
-
-        Self {
-            max_tile_pixels: MAX_PIXELS,
-            overlap: 16,
-        }
-    }
-}
-
 impl TileConfig {
-    /// Derive tile capacity from the device storage-buffer and allocation limits.
+    /// Derive tile capacity from the device limits for buffers holding `bytes_per_pixel` bytes
+    /// per pixel, with no overlap until one is reserved.
     #[must_use]
-    pub fn from_limits(limits: &wgpu::Limits) -> Self {
-        const BYTES_PER_PIXEL_WORST_CASE: u64 = 8; // vec2<i32> in watershed
+    pub fn from_limits(limits: &wgpu::Limits, bytes_per_pixel: u64) -> Self {
         let max_buffer_size = limits
             .max_storage_buffer_binding_size
             .min(limits.max_buffer_size);
-        let max_pixels =
-            usize::try_from(max_buffer_size / BYTES_PER_PIXEL_WORST_CASE).unwrap_or(usize::MAX);
+        let max_pixels = max_buffer_size
+            .checked_div(bytes_per_pixel)
+            .and_then(|pixels| usize::try_from(pixels).ok())
+            .unwrap_or(usize::MAX);
 
         Self {
             max_tile_pixels: max_pixels,
-            overlap: 16,
+            overlap: 0,
         }
+    }
+
+    /// Set the overlap and shrink tile cores so that each tile, overlap included, still fits.
+    ///
+    /// # Errors
+    /// Returns an error if the overlap leaves no room for a tile core.
+    pub fn reserve_overlap(self, overlap: usize) -> Result<Self> {
+        let side = self.max_tile_pixels.isqrt();
+        let core_side = side.saturating_sub(overlap.saturating_mul(2));
+        ensure!(
+            core_side > 0,
+            "GPU buffer is too small for a {overlap}-pixel tile overlap"
+        );
+        Ok(Self {
+            max_tile_pixels: core_side.saturating_mul(core_side),
+            overlap,
+        })
     }
 }
 
@@ -125,6 +130,27 @@ impl TileGrid {
         }
 
         tiles
+    }
+
+    /// Construct the tile grid for an image that exceeds `config`'s capacity, shrinking tile
+    /// cores so each tile and its `overlap` still fit, or return `None` if the image fits.
+    ///
+    /// # Errors
+    /// Returns an error if the overlap leaves no room for a tile core.
+    pub fn new_with_overlap_if_needed(
+        width: u32,
+        height: u32,
+        config: TileConfig,
+        overlap: usize,
+    ) -> Result<Option<Self>> {
+        if !Self::needs_tiling(width, height, &config) {
+            return Ok(None);
+        }
+        Ok(Some(Self::new(
+            width,
+            height,
+            &config.reserve_overlap(overlap)?,
+        )))
     }
 
     /// Check whether the image pixel count exceeds the configured tile capacity.

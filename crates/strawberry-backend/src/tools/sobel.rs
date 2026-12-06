@@ -9,7 +9,7 @@ use strawberry_processing::{GpuImageProcessor, sobel::GpuSobel};
 
 use async_trait::async_trait;
 use strawberry_types::{
-    BackendToolType, ImageCollection, PipelineObjectMessage, PlaneProgressExt, ReportPlaneProgress,
+    BackendToolType, ImageCollection, PipelineObjectMessage, PlaneResults, ReportPlaneProgress,
     SobelMessage, SobelState, ToolBackend, ToolInput, ToolState,
 };
 
@@ -46,10 +46,12 @@ impl ToolBackend for Sobel {
             None
         };
 
-        for image in images.planes_mut().report_progress(report_planes) {
-            *image = Arc::new(self.processor.apply_sobel(image, threshold).await?);
-        }
-        Ok(())
+        let inputs: Vec<_> = images.planes().cloned().collect();
+        let mut results = PlaneResults::new(images.planes_mut(), report_planes);
+        self.processor
+            .apply_sobel_to_planes(&inputs, threshold, |image| results.store(image))
+            .await?;
+        results.finish()
     }
 
     /// Apply tool commands and canvas input to this instance.
