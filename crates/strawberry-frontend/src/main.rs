@@ -319,10 +319,10 @@ impl PrimaryViewer {
             ))
             .child(divider())
             .child(self.render_canvas_tool_button(
-                "trace-nerve",
-                "Trace nerve",
-                Icon::trace_nerve(),
-                Some(ManualAnnotationTool::TraceNerve),
+                "smart-trace",
+                "Smart trace",
+                Icon::smart_trace(),
+                Some(ManualAnnotationTool::SmartTrace),
                 cx,
             ))
     }

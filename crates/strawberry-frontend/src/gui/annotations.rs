@@ -543,7 +543,7 @@ impl AnnotationPanel {
         let layer_for_delete = layer.clone();
         let kind_icon = match layer.kind {
             AnnotationLayerKind::Counts => Icon::place_count(),
-            AnnotationLayerKind::Traces => Icon::trace_nerve(),
+            AnnotationLayerKind::Traces => Icon::smart_trace(),
         }
         .size(13.)
         .color(if selected && layer.visible {

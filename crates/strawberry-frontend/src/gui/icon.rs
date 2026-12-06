@@ -60,8 +60,8 @@ impl Icon {
         Self::from_asset("lasso.svg")
     }
 
-    /// Create the nerve tracing icon.
-    pub fn trace_nerve() -> Self {
+    /// Create the smart trace icon.
+    pub fn smart_trace() -> Self {
         Self::from_asset("path.svg")
     }
 

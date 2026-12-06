@@ -1,7 +1,7 @@
 use std::mem;
 
 use anyhow::{Context, Result, bail, ensure};
-use strawberry_processing::nervetracer::create_path;
+use strawberry_processing::smart_tracer::create_path;
 use strawberry_types::{
     AnnotationEdit, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
     AnnotationRecords, CountAnnotations, CountData, ManualAnnotationTool, Position, PositionTraces,
@@ -24,7 +24,7 @@ impl AnnotationEditor {
             ManualAnnotationTool::PlaceCount => self.place_count(context, point),
             ManualAnnotationTool::DeleteCount => self.delete_nearby_counts(context, point),
             ManualAnnotationTool::LassoCounts => Ok(()),
-            ManualAnnotationTool::TraceNerve => self.trace_to_point(context, point),
+            ManualAnnotationTool::SmartTrace => self.trace_to_point(context, point),
         }
     }
 

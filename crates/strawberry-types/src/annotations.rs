@@ -197,7 +197,7 @@ pub enum ManualAnnotationTool {
     PlaceCount,
     DeleteCount,
     LassoCounts,
-    TraceNerve,
+    SmartTrace,
 }
 
 impl ManualAnnotationTool {
@@ -206,7 +206,7 @@ impl ManualAnnotationTool {
     pub const fn kind(self) -> AnnotationLayerKind {
         match self {
             Self::PlaceCount | Self::DeleteCount | Self::LassoCounts => AnnotationLayerKind::Counts,
-            Self::TraceNerve => AnnotationLayerKind::Traces,
+            Self::SmartTrace => AnnotationLayerKind::Traces,
         }
     }
 }

@@ -65,7 +65,7 @@ impl BackendToolType {
 
     /// Return whether this kind takes a channel selection and, if it does, how it caches.
     ///
-    /// The Compositor, Decomposer, Nerve Tracer and Automatic Segmentation index channels
+    /// The Compositor, Decomposer, and Automatic Segmentation index channels
     /// themselves, so they receive the whole input. The Counter merges detections across its
     /// channels, so it caches them together. The other tools process each plane on its own, so
     /// they cache each channel separately.
