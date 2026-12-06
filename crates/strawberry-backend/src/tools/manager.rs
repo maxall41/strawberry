@@ -1,15 +1,15 @@
 use super::{
     Compositor, Contrast, Counter, Decomposer, DifferenceOfGaussians, GaussianBlur, Grayscale,
     LocalMaxima, Morphology, ObjectSizeFilter, RollingBall, Sobel, Threshold, Watershed,
-    automatic_segmentation::AutomaticSegmentation, base::ToolEvents, nervetracer::NerveTracer,
+    automatic_segmentation::AutomaticSegmentation, base::ToolEvents,
 };
 use crate::utils::pipeline_io::{self, SavedTool};
 use anyhow::{Context as _, anyhow, ensure};
 use indexmap::IndexMap;
-use std::{mem, path::Path, sync::Arc};
+use std::{collections::HashMap, mem, path::Path, sync::Arc};
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
-    BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection, ChannelSet,
+    BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection, ChannelSet, InputGeometry,
     PendingProcessing, PipelineState, Position, ToolBackend, ToolChannels, ToolId, ToolState,
     ToolSummary, get_tool_instance_labels,
 };
@@ -71,8 +71,18 @@ pub struct ToolInstance {
     tool_state_sender: watch::Sender<ToolState>,
     pub(crate) channels: InstanceChannels,
     pub(crate) newly_lost_channels: ChannelSet,
+    input_geometry: Option<InputGeometry>,
 }
 impl ToolInstance {
+    /// Return the grid and stack shape this stage received in the last successful pass.
+    #[must_use]
+    pub const fn get_input_geometry(&self) -> Option<InputGeometry> {
+        self.input_geometry
+    }
+    /// Record the grid and stack shape this stage received in the last successful pass.
+    pub const fn set_input_geometry(&mut self, geometry: Option<InputGeometry>) {
+        self.input_geometry = geometry;
+    }
     /// Subscribe to the latest state of this tool instance.
     #[must_use]
     pub fn subscribe_state(&self) -> watch::Receiver<ToolState> {
@@ -178,6 +188,18 @@ impl ToolManager {
             channel_loss: ChannelLossPolicy::default(),
         }
     }
+    /// Record the stage input geometries observed during the last successful pass.
+    pub fn apply_stage_input_geometries(&mut self, geometries: &HashMap<ToolId, InputGeometry>) {
+        for (id, tool) in &mut self.tools {
+            tool.set_input_geometry(geometries.get(id).copied());
+        }
+    }
+    /// Forget every tool's recorded input geometry when the loaded image collection changes.
+    pub fn clear_stage_input_geometries(&mut self) {
+        for tool in self.tools.values_mut() {
+            tool.set_input_geometry(None);
+        }
+    }
     /// Subscribe to ordered tool summaries and the selected instance.
     #[must_use]
     pub fn subscribe_pipeline_state(&self) -> watch::Receiver<PipelineState> {
@@ -216,7 +238,6 @@ impl ToolManager {
             BackendToolType::Grayscale => Box::new(Grayscale::new(events, gpu).await?),
             BackendToolType::LocalMaxima => Box::new(LocalMaxima::new(events, gpu).await?),
             BackendToolType::Morphology => Box::new(Morphology::new(events, gpu).await?),
-            BackendToolType::NerveTracer => Box::new(NerveTracer::new(events)),
             BackendToolType::ObjectSizeFilter => Box::new(ObjectSizeFilter::new(events)),
             BackendToolType::RollingBall => Box::new(RollingBall::new(events, gpu).await?),
             BackendToolType::Sobel => Box::new(Sobel::new(events, gpu).await?),
@@ -230,6 +251,7 @@ impl ToolManager {
             tool_state_sender,
             channels: InstanceChannels::for_kind(kind),
             newly_lost_channels: ChannelSet::default(),
+            input_geometry: None,
         })
     }
     /// Create, enable, and select a new tool instance editing the viewed `position`.

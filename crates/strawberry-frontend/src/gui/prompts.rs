@@ -3,10 +3,8 @@
     reason = "Native dialogs run on GPUI's main-thread window context"
 )]
 
-use std::collections::HashSet;
-
 use gpui::{AsyncWindowContext, PromptLevel};
-use strawberry_types::{AnnotationPlacement, ExportScope, Position, Shape};
+use strawberry_types::{DraftResolution, ExportScope, Shape};
 
 /// How the user chose to load several images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,6 +20,7 @@ pub enum ImportChoice {
 /// Show a native choice dialog with a Cancel button; `None` means the user cancelled.
 async fn choose<T: Copy>(
     cx: &mut AsyncWindowContext,
+    level: PromptLevel,
     message: &str,
     detail: Option<&str>,
     options: &[(&str, T)],
@@ -31,11 +30,21 @@ async fn choose<T: Copy>(
         .map(|(label, _)| *label)
         .chain(["Cancel"])
         .collect();
-    let answer = cx
-        .prompt(PromptLevel::Info, message, detail, &labels)
-        .await
-        .ok()?;
+    let answer = cx.prompt(level, message, detail, &labels).await.ok()?;
     options.get(answer).map(|(_, value)| *value)
+}
+
+/// Show a native confirmation dialog with a destructive or primary action and Cancel.
+async fn confirm(
+    cx: &mut AsyncWindowContext,
+    level: PromptLevel,
+    message: &str,
+    detail: Option<&str>,
+    confirm_label: &str,
+) -> bool {
+    choose(cx, level, message, detail, &[(confirm_label, ())])
+        .await
+        .is_some()
 }
 
 /// Ask whether several images load as the channels of one image, a stack, or a hyperstack.
@@ -45,75 +54,13 @@ pub async fn ask_image_arrangement(
 ) -> Option<ImportChoice> {
     choose(
         cx,
+        PromptLevel::Info,
         &format!("Load {image_count} images as channels, a stack, or a hyperstack?"),
         Some("Stacks have only one dimension. Hyperstacks have multiple dimensions."),
         &[
             ("Channels", ImportChoice::Channels),
             ("Stack", ImportChoice::Stack),
             ("Hyperstack", ImportChoice::Hyperstack),
-        ],
-    )
-    .await
-}
-
-/// Ask where annotations read from a file load, given the positions of `shape` they were
-/// `saved` on. Annotations saved on several positions load onto the current position or split
-/// across positions, and those saved on another loaded position load onto the current or saved
-/// one. Annotations saved on positions `shape` lacks cannot be split, so the user is warned and
-/// may only load them onto the current position. Otherwise they load onto the `selected`
-/// position without asking.
-pub async fn ask_annotation_placement(
-    cx: &mut AsyncWindowContext,
-    annotations: &str,
-    saved: &HashSet<Position>,
-    selected: Position,
-    shape: Shape,
-) -> Option<AnnotationPlacement> {
-    if shape.position_count() <= 1 {
-        return Some(AnnotationPlacement::CurrentPosition);
-    }
-    let missing = saved
-        .iter()
-        .filter(|&&position| !shape.contains_position(position))
-        .count();
-    if missing > 0 {
-        return choose(
-            cx,
-            &format!("These {annotations} were saved on {missing} image(s) that are not loaded."),
-            None,
-            &[(
-                "Load onto Current Image",
-                AnnotationPlacement::CurrentPosition,
-            )],
-        )
-        .await;
-    }
-    let (message, split_label) = match saved.len() {
-        0 => return Some(AnnotationPlacement::CurrentPosition),
-        1 => {
-            if saved.contains(&selected) {
-                return Some(AnnotationPlacement::CurrentPosition);
-            }
-            (
-                format!("These {annotations} were saved on another image."),
-                "Load onto Saved Image",
-            )
-        }
-        count => (
-            format!("These {annotations} span {count} images."),
-            "Split Across Images",
-        ),
-    };
-    choose(
-        cx,
-        &message,
-        None,
-        &[
-            (
-                "Load onto Current Image",
-                AnnotationPlacement::CurrentPosition,
-            ),
-            (split_label, AnnotationPlacement::SplitByPosition),
         ],
     )
     .await
@@ -141,9 +88,61 @@ pub async fn ask_export_scope(cx: &mut AsyncWindowContext, shape: Shape) -> Opti
     };
     choose(
         cx,
+        PromptLevel::Info,
         message,
         Some("All images are saved as TIFF images in a ZIP archive."),
         &options,
+    )
+    .await
+}
+
+/// Ask the user to confirm discarding all manual annotations before loading new images.
+pub async fn confirm_discard_annotations(cx: &mut AsyncWindowContext) -> bool {
+    confirm(
+        cx,
+        PromptLevel::Warning,
+        "Discard the current annotations?",
+        Some("Opening a new image clears all manual annotations in this workspace."),
+        "Discard and Open",
+    )
+    .await
+}
+
+/// Ask the user to confirm deleting a manual annotation layer with records or drafts.
+pub async fn confirm_delete_layer(cx: &mut AsyncWindowContext, name: &str) -> bool {
+    confirm(
+        cx,
+        PromptLevel::Warning,
+        &format!("Delete {name}?"),
+        Some("This deletes all annotations in the layer."),
+        "Delete",
+    )
+    .await
+}
+
+/// Ask the user to confirm deleting a count type across all planes in the hyperstack.
+pub async fn confirm_delete_count_type(cx: &mut AsyncWindowContext, name: &str) -> bool {
+    confirm(
+        cx,
+        PromptLevel::Warning,
+        &format!("Delete {name}?"),
+        Some("This deletes all counts of this type across every plane."),
+        "Delete",
+    )
+    .await
+}
+
+/// Ask whether draft trace segments should be committed or discarded before saving.
+pub async fn ask_trace_draft_resolution(cx: &mut AsyncWindowContext) -> Option<DraftResolution> {
+    choose(
+        cx,
+        PromptLevel::Info,
+        "Save traces with drafts?",
+        Some("Applies to drafts on all planes."),
+        &[
+            ("Commit Drafts and Save", DraftResolution::Commit),
+            ("Discard Drafts and Save", DraftResolution::Discard),
+        ],
     )
     .await
 }

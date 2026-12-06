@@ -1,3 +1,4 @@
+pub mod annotations;
 pub mod channels;
 pub mod color;
 pub mod consts;
@@ -9,6 +10,7 @@ pub mod traits;
 pub mod types;
 
 // Re-export everything for convenience
+pub use annotations::*;
 pub use channels::*;
 pub use color::*;
 pub use consts::*;

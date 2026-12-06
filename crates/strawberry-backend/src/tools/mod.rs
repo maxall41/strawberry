@@ -10,7 +10,6 @@ pub mod grayscale;
 pub mod local_maxima;
 pub mod manager;
 pub mod morphology;
-pub mod nervetracer;
 pub mod object_size_filter;
 pub mod rolling_ball;
 pub mod sobel;

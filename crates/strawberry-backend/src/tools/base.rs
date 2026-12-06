@@ -72,7 +72,7 @@ macro_rules! impl_tool_cache {
             &self,
             slot: strawberry_types::CacheSlot,
             input: &strawberry_types::ImageCollection,
-        ) -> Option<strawberry_types::ImageCollection> {
+        ) -> Option<strawberry_types::StageOutput> {
             self.cache.valid_output(&self.state, slot, input)
         }
 
@@ -81,7 +81,7 @@ macro_rules! impl_tool_cache {
             &mut self,
             slot: strawberry_types::CacheSlot,
             input: &strawberry_types::ImageCollection,
-            output: strawberry_types::ImageCollection,
+            output: strawberry_types::StageOutput,
         ) {
             self.cache.store_output(&self.state, slot, input, output);
         }

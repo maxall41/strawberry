@@ -7,15 +7,19 @@ use num_traits::ToPrimitive;
 
 use anyhow::Result;
 use commands::{
-    OpenFile, PalleteCommand, Quit, SaveImage, ToggleCommandPalette, ToggleSidebar, ZoomFit,
-    ZoomIn, ZoomOut,
+    AnnotationSettings, OpenFile, PalleteCommand, Quit, SaveImage, ToggleCommandPalette,
+    ToggleSidebar, ZoomFit, ZoomIn, ZoomOut,
 };
 use gpui::{
     Animation, AnimationExt, App, AppContext, AssetSource, AsyncWindowContext, Bounds, Context,
     Entity, ExternalPaths, FocusHandle, Focusable, ImageSource, KeyBinding, KeyDownEvent,
-    KeyUpEvent, Menu, MenuItem, ModifiersChangedEvent, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Pixels, Point, RenderImage, ScrollWheelEvent, SharedString, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px, size,
+    KeyUpEvent, Menu, MenuItem, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, Rgba, ScrollWheelEvent, SharedString,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px,
+    size,
+};
+use gui::annotations::{
+    AnnotationPanel, AnnotationPanelEvent, resolve_annotation_shortcut, send_annotation_command,
 };
 use gui::busy::{BusyOverlay, set_pipeline_busy};
 use gui::code_editor::{
@@ -28,10 +32,15 @@ use gui::hyperstack_bar::{HyperstackBar, ViewSelected};
 use gui::hyperstack_importer::{HyperstackImporter, ImporterClosed};
 use gui::icon::Icon;
 use gui::palette::{CommandPalette, PaletteDismissed};
-use gui::prompts::{ImportChoice, ask_export_scope, ask_image_arrangement};
+use gui::prompts::{
+    ImportChoice, ask_export_scope, ask_image_arrangement, confirm_discard_annotations,
+};
 use gui::sidebar::{ToolSelected, ToolSidebar};
+use gui::theme;
+use gui::tool_panel;
 use gui::workspace::{
-    SIDEBAR_GRIP_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, TOOLBAR_HEIGHT, WorkspaceLayout,
+    CANVAS_TOOLBAR_WIDTH, SIDEBAR_GRIP_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SidebarTab,
+    TOOLBAR_HEIGHT, WorkspaceLayout,
 };
 use image::{Frame, RgbaImage};
 use rfd::FileDialog;
@@ -45,8 +54,9 @@ use std::time::Duration;
 use std::{mem, panic, ptr};
 use strawberry_backend::{Pipeline, hyperstack::collect_file_names};
 use strawberry_types::{
-    Coordinates, ExportScope, FeedbackLevel, FrontendMessage, ImageArrangement, OutputFrame,
-    PipelineCommand, PipelineProgress, PlaneProgress, Shape,
+    AnnotationCommand, AnnotationSnapshot, CanvasTarget, Coordinates, ExportScope, FeedbackLevel,
+    FrontendMessage, ImageArrangement, ManualAnnotationTool, OutputFrame, PipelineCommand,
+    PipelineProgress, PlaneProgress, Shape,
     overlay::{CircleStyle, OverlayCollection, OverlayElement},
 };
 use tokio::{
@@ -137,6 +147,13 @@ impl AssetSource for Assets {
     }
 }
 
+/// The plane and pointer position captured when a canvas gesture began.
+struct CanvasGesture {
+    target: CanvasTarget,
+    origin: Point<Pixels>,
+    dragged: bool,
+}
+
 struct PrimaryViewer {
     focus_handle: FocusHandle,
     zoom_level: f32,
@@ -153,13 +170,15 @@ struct PrimaryViewer {
     output_is_current: bool,
     img_coords: Arc<RwLock<Option<Bounds<Pixels>>>>,
     overlays: OverlayCollection,
+    annotations: Arc<AnnotationSnapshot>,
+    segmentation_labeling: bool,
+    canvas_target: Option<CanvasTarget>,
+    canvas_gesture: Option<CanvasGesture>,
     annotation_images: HashMap<usize, (Arc<RgbaImage>, Arc<RenderImage>)>,
     snap_target: Option<(f32, f32)>,
     toasts: Vec<Entity<FeedbackModal>>,
     lost_channels_toast: Option<Entity<FeedbackModal>>,
     last_viewport_size: Option<gpui::Size<Pixels>>,
-    image_directory: Arc<RwLock<Option<PathBuf>>>,
-    image_loaded: bool,
     pan_loop_running: bool,
     activity: Option<PipelineActivity>,
     activity_epoch: u64,
@@ -168,12 +187,11 @@ struct PrimaryViewer {
     focus_before_palette: Option<FocusHandle>,
     commands: Rc<[PalleteCommand]>,
     sidebar: Entity<ToolSidebar>,
+    annotation_panel: Entity<AnnotationPanel>,
     importer: Option<Entity<HyperstackImporter>>,
     hyperstack_bar: Entity<HyperstackBar>,
     /// Shape of the displayed output, which sets the hyperstack bar's rows.
     shape: Shape,
-    /// Load that produced the displayed frame; a new load resets the view.
-    load_generation: Option<u64>,
     layout: WorkspaceLayout,
 }
 
@@ -197,8 +215,10 @@ async fn load_images(
         ImportChoice::Channels
     };
     if let Err(e) = viewer.update_in(cx, |viewer, window, cx| match choice {
-        ImportChoice::Channels => viewer.send_load(files, ImageArrangement::Channels),
-        ImportChoice::Stack => viewer.send_load(files, ImageArrangement::Stack),
+        ImportChoice::Channels => {
+            viewer.send_load(files, ImageArrangement::Channels, false, window, cx);
+        }
+        ImportChoice::Stack => viewer.send_load(files, ImageArrangement::Stack, false, window, cx),
         ImportChoice::Hyperstack => viewer.open_hyperstack_importer(files, window, cx),
     }) {
         eprintln!("Failed to load images: {e}");
@@ -214,9 +234,238 @@ impl PrimaryViewer {
     /// Toggle sidebar visibility and update the image viewport.
     fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
         self.layout.sidebar_visible = !self.layout.sidebar_visible;
+        if !self.layout.sidebar_visible {
+            self.annotation_panel.update(cx, AnnotationPanel::cancel_rename);
+        }
         self.pressed_keys.clear();
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    /// Reveal the workspace sidebar switched to the Annotations tab.
+    fn handle_show_annotations(
+        &mut self,
+        _: &AnnotationSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.layout.sidebar_visible = true;
+        self.layout.sidebar_tab = SidebarTab::Annotations;
+        self.pressed_keys.clear();
+        let panel_focus = self.annotation_panel.read(cx).focus_handle(cx);
+        if self.palette.is_some() {
+            self.focus_before_palette = Some(panel_focus);
+        } else {
+            window.focus(&panel_focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// Send an annotation command tied to the displayed frame.
+    fn send_annotation_command(&self, command: AnnotationCommand) {
+        if let Some(target) = self.canvas_target {
+            send_annotation_command(&self.command_sender, target, command);
+        }
+    }
+
+    /// Build a single button for the left-hand canvas tool strip.
+    fn render_canvas_tool_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        icon: Icon,
+        mode: Option<ManualAnnotationTool>,
+        cx: &Context<Self>,
+    ) -> Button {
+        let selected = self.annotations.mode == mode;
+        Button::new(id)
+            .variant(ButtonVariant::Ghost)
+            .icon(icon, label)
+            .tooltip_text(label)
+            .selected(selected && !self.segmentation_labeling)
+            .disabled(
+                self.segmentation_labeling || (mode.is_some() && self.canvas_target.is_none()),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.send_annotation_command(AnnotationCommand::SetMode(mode));
+                this.focus_handle.focus(window, cx);
+            }))
+    }
+
+    /// Build the editing modes independently of the active right-hand tab.
+    fn render_canvas_toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let divider = || div().w(px(22.)).h(px(1.)).my_1().bg(theme::BORDER_MUTED);
+        div()
+            .id("canvas-toolbar")
+            .flex()
+            .flex_none()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .w(px(CANVAS_TOOLBAR_WIDTH))
+            .py_2()
+            .border_r_1()
+            .border_color(theme::BORDER_MUTED)
+            .child(self.render_canvas_tool_button(
+                "canvas-pointer",
+                "Pointer",
+                Icon::cursor(),
+                None,
+                cx,
+            ))
+            .child(divider())
+            .child(self.render_canvas_tool_button(
+                "place-count",
+                "Place count",
+                Icon::place_count(),
+                Some(ManualAnnotationTool::PlaceCount),
+                cx,
+            ))
+            .child(self.render_canvas_tool_button(
+                "delete-count",
+                "Delete count",
+                Icon::delete_count(),
+                Some(ManualAnnotationTool::DeleteCount),
+                cx,
+            ))
+            .child(self.render_canvas_tool_button(
+                "lasso-counts",
+                "Lasso delete counts",
+                Icon::lasso_counts(),
+                Some(ManualAnnotationTool::LassoCounts),
+                cx,
+            ))
+            .child(divider())
+            .child(self.render_canvas_tool_button(
+                "smart-trace",
+                "Smart trace",
+                Icon::smart_trace(),
+                Some(ManualAnnotationTool::SmartTrace),
+                cx,
+            ))
+    }
+
+    /// Build the shared right-hand tabs while keeping both sidebar views alive.
+    fn render_workspace_sidebar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let tab = self.layout.sidebar_tab;
+        let tabs = [
+            (SidebarTab::Pipeline, "sidebar-tab-pipeline", "Pipeline"),
+            (
+                SidebarTab::Annotations,
+                "sidebar-tab-annotations",
+                "Annotations",
+            ),
+        ];
+        div()
+            .id("workspace-sidebar")
+            .flex()
+            .flex_col()
+            .flex_none()
+            .h_full()
+            .w(px(self.layout.sidebar_width))
+            .min_h_0()
+            .child(
+                div()
+                    .h(px(TOOLBAR_HEIGHT))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .px_2()
+                    .border_b_1()
+                    .border_color(theme::BORDER_MUTED)
+                    .child(tool_panel::segmented().children(tabs.map(|(value, id, label)| {
+                        Button::new(id)
+                            .variant(ButtonVariant::Ghost)
+                            .compact()
+                            .selected(tab == value)
+                            .label(label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.layout.sidebar_tab != value
+                                    && value != SidebarTab::Annotations
+                                {
+                                    this.annotation_panel
+                                        .update(cx, AnnotationPanel::cancel_rename);
+                                }
+                                this.layout.sidebar_tab = value;
+                                this.pressed_keys.clear();
+                                if value == SidebarTab::Annotations {
+                                    let focus = this.annotation_panel.read(cx).focus_handle(cx);
+                                    window.focus(&focus, cx);
+                                }
+                                cx.notify();
+                            }))
+                    })))
+                    .child(self.render_sidebar_header_actions(tab, cx)),
+            )
+            .child(div().flex_1().min_h_0().overflow_hidden().child(match tab {
+                SidebarTab::Pipeline => self.sidebar.clone().into_any_element(),
+                SidebarTab::Annotations => self.annotation_panel.clone().into_any_element(),
+            }))
+    }
+
+    /// Build the Load/Save buttons corresponding to the active sidebar tab.
+    fn render_sidebar_header_actions(
+        &self,
+        tab: SidebarTab,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        match tab {
+            SidebarTab::Pipeline => div()
+                .flex()
+                .gap_1()
+                .children([(false, "Load"), (true, "Save")].map(|(save, label)| {
+                    Button::new(if save {
+                        "save-pipeline"
+                    } else {
+                        "load-pipeline"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .compact()
+                    .label(label)
+                    .tooltip_text(format!("{label} pipeline"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.sidebar.update(cx, |_, cx| {
+                            ToolSidebar::pipeline_file(save, window, cx);
+                        });
+                    }))
+                })),
+            SidebarTab::Annotations => {
+                let panel = self.annotation_panel.read(cx);
+                let can_load = panel.can_load();
+                let can_save = panel.can_save();
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(
+                        Button::new("load-annotations")
+                            .variant(ButtonVariant::Ghost)
+                            .compact()
+                            .label("Load")
+                            .tooltip_text("Load annotations")
+                            .disabled(!can_load)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.annotation_panel.update(cx, |panel, cx| {
+                                    panel.open_load_dialog(window, cx);
+                                });
+                            })),
+                    )
+                    .child(
+                        Button::new("save-annotations")
+                            .variant(ButtonVariant::Ghost)
+                            .compact()
+                            .label("Save")
+                            .tooltip_text("Save selected layer")
+                            .disabled(!can_save)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.annotation_panel.update(cx, |panel, cx| {
+                                    panel.open_save_dialog(window, cx);
+                                });
+                            })),
+                    )
+            }
+        }
     }
 
     /// Fit the image within the current canvas.
@@ -447,13 +696,21 @@ impl PrimaryViewer {
 
     /// Display a processed image and refresh the hyperstack bar and canvas overlays.
     fn show_output(&mut self, frame: OutputFrame, window: &mut Window, cx: &mut Context<Self>) {
+        let target = frame.get_canvas_target();
+        let previous_generation = self.canvas_target.map(|canvas| canvas.load_generation);
         // Within one load the hyperstack bar leads and frames follow it, so a frame still in
         // flight cannot pull a slider back to an earlier image.
-        if self.load_generation != Some(frame.load_generation) || self.shape != frame.shape {
-            self.load_generation = Some(frame.load_generation);
-            self.set_hyperstack_view(frame.coordinates, frame.shape, cx);
+        if previous_generation != Some(target.load_generation) || self.shape != frame.geometry.shape
+        {
+            self.set_hyperstack_view(frame.coordinates, frame.geometry.shape, cx);
         }
         self.output_is_current = frame.is_current;
+        self.canvas_target = Some(target);
+        self.annotations = frame.annotations;
+        self.segmentation_labeling = frame.segmentation_labeling;
+        self.annotation_panel.update(cx, |panel, cx| {
+            panel.show(target, self.annotations.clone(), frame.is_current, cx);
+        });
         if ptr::eq(self.displayed_frame.as_ptr(), Arc::as_ptr(&frame.image)) {
             cx.notify();
             return;
@@ -478,7 +735,6 @@ impl PrimaryViewer {
 
         self.original_width = new_width;
         self.original_height = new_height;
-        self.image_loaded = true;
         let previous = mem::replace(&mut self.display_image, ImageSource::Render(img_data));
 
         if let ImageSource::Render(previous) = previous
@@ -497,11 +753,14 @@ impl PrimaryViewer {
     /// Return the canvas and hyperstack bar to their empty state once a new load discards the
     /// displayed output.
     fn clear_output(&mut self, cx: &mut Context<Self>) {
-        self.load_generation = None;
         self.set_hyperstack_view(Coordinates::default(), Shape::default(), cx);
-        self.image_loaded = false;
         self.output_is_current = false;
         self.displayed_frame = Weak::new();
+        self.canvas_target = None;
+        self.canvas_gesture = None;
+        self.annotations = Arc::default();
+        self.segmentation_labeling = false;
+        self.annotation_panel.update(cx, AnnotationPanel::clear);
         cx.notify();
     }
 
@@ -625,9 +884,7 @@ impl PrimaryViewer {
     }
 
     /// Prompt for input images and queue them for loading.
-    fn handle_open_file(&mut self, _: &OpenFile, window: &mut Window, cx: &mut Context<Self>) {
-        let image_dir = self.image_directory.clone();
-
+    fn open_file_dialog(window: &Window, cx: &Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
             let files = FileDialog::new()
                 .add_filter("image", &["tif", "tiff", "png", "jpg", "jpeg", "bmp"])
@@ -635,13 +892,6 @@ impl PrimaryViewer {
                 .pick_files();
 
             if let Some(files) = files {
-                if let Some(first_file) = files.first()
-                    && let Some(parent) = first_file.parent()
-                    && let Ok(mut dir) = image_dir.write()
-                {
-                    *dir = Some(parent.to_path_buf());
-                }
-
                 load_images(this, files, cx).await;
             }
         })
@@ -848,10 +1098,20 @@ impl PrimaryViewer {
         if self.palette.is_some() || !self.focus_handle.is_focused(window) {
             return;
         }
+        if let Some(command) = resolve_annotation_shortcut(&self.annotations, event) {
+            self.send_annotation_command(command);
+            cx.stop_propagation();
+            return;
+        }
         if event.keystroke.modifiers.modified() {
             return;
         }
         let key = &event.keystroke.key;
+        if key == "escape" && self.annotations.mode.is_some() {
+            self.send_annotation_command(AnnotationCommand::SetMode(None));
+            cx.stop_propagation();
+            return;
+        }
         if matches!(key.as_str(), "w" | "a" | "s" | "d") {
             self.pressed_keys.insert(key.clone());
             self.start_pan_loop(window, cx);
@@ -870,15 +1130,36 @@ impl PrimaryViewer {
         }
     }
 
-    /// Queue images for loading in the given arrangement.
-    fn send_load(&self, files: Vec<PathBuf>, arrangement: ImageArrangement) {
-        if let Err(e) = self.command_sender.send(PipelineCommand::Load {
-            files,
-            arrangement,
-            reply: oneshot::channel().0,
-        }) {
-            eprintln!("Failed to send loaded images to pipeline: {e}");
-        }
+    /// Confirm loss of annotations before queueing this image arrangement.
+    fn send_load(
+        &self,
+        files: Vec<PathBuf>,
+        arrangement: ImageArrangement,
+        close_importer: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let confirmation = self.annotations.load_confirmation;
+        let sender = self.command_sender.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            if confirmation.is_some() && !confirm_discard_annotations(cx).await {
+                return;
+            }
+            if close_importer {
+                let _ = this.update_in(cx, |viewer, window, cx| {
+                    viewer.importer = None;
+                    viewer.focus_handle.focus(window, cx);
+                    cx.notify();
+                });
+            }
+            let _ = sender.send(PipelineCommand::Load {
+                files,
+                arrangement,
+                confirmed_annotations: confirmation,
+                reply: oneshot::channel().0,
+            });
+        })
+        .detach();
     }
 
     /// Open the hyperstack importer.
@@ -900,13 +1181,15 @@ impl PrimaryViewer {
         cx.subscribe_in(
             &importer,
             window,
-            |viewer, _importer, event: &ImporterClosed, window, cx| {
-                if let ImporterClosed::Imported { files, arrangement } = event {
-                    viewer.send_load(files.clone(), arrangement.clone());
+            |viewer, _importer, event: &ImporterClosed, window, cx| match event {
+                ImporterClosed::Imported { files, arrangement } => {
+                    viewer.send_load(files.clone(), arrangement.clone(), true, window, cx);
                 }
-                viewer.importer = None;
-                viewer.focus_handle.focus(window, cx);
-                cx.notify();
+                ImporterClosed::Cancelled => {
+                    viewer.importer = None;
+                    viewer.focus_handle.focus(window, cx);
+                    cx.notify();
+                }
             },
         )
         .detach();
@@ -983,6 +1266,89 @@ impl PrimaryViewer {
             .to_u64()?;
         (x < u64::from(self.original_width) && y < u64::from(self.original_height))
             .then_some((x, y))
+    }
+
+    /// Capture the initiating frame before delivering the first drag event.
+    fn start_canvas_gesture(
+        &mut self,
+        event: &MouseDownEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let Some(target) = self.canvas_target else {
+            return;
+        };
+        let Some((x, y)) =
+            self.screen_to_image_coords(f32::from(event.position.x), f32::from(event.position.y))
+        else {
+            return;
+        };
+        self.canvas_gesture = Some(CanvasGesture {
+            target,
+            origin: event.position,
+            dragged: false,
+        });
+        let _ = self
+            .command_sender
+            .send(PipelineCommand::InteractionStart(x, y, target));
+    }
+
+    /// Forward moves to the frame that received the corresponding mouse-down.
+    fn move_canvas_gesture(
+        &mut self,
+        event: &MouseMoveEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        if self.canvas_gesture.is_none() {
+            return;
+        }
+        if !event.dragging() {
+            self.end_canvas_gesture(None);
+            return;
+        }
+        let Some(gesture) = &mut self.canvas_gesture else {
+            return;
+        };
+        gesture.dragged |= (f32::from(event.position.x) - f32::from(gesture.origin.x)).abs() > 3.0
+            || (f32::from(event.position.y) - f32::from(gesture.origin.y)).abs() > 3.0;
+        let target = gesture.target;
+        if self.canvas_target == Some(target)
+            && let Some((x, y)) = self
+                .screen_to_image_coords(f32::from(event.position.x), f32::from(event.position.y))
+        {
+            let _ = self
+                .command_sender
+                .send(PipelineCommand::InteractionMove(x, y, target));
+        }
+    }
+
+    /// Finish the captured gesture and emit a click only for a compatible stationary release.
+    fn end_canvas_gesture(&mut self, position: Option<Point<Pixels>>) {
+        let Some(gesture) = self.canvas_gesture.take() else {
+            return;
+        };
+        let _ = self
+            .command_sender
+            .send(PipelineCommand::InteractionEnd(gesture.target));
+        if !gesture.dragged
+            && !self.segmentation_labeling
+            && self.canvas_target == Some(gesture.target)
+            && let Some(position) = position
+            && let Some((x, y)) =
+                self.screen_to_image_coords(f32::from(position.x), f32::from(position.y))
+        {
+            let _ = self
+                .command_sender
+                .send(PipelineCommand::HandleClick(x, y, gesture.target));
+        }
+    }
+
+    /// Draw annotations above the tool overlays without changing tool image-mask indices.
+    fn iter_canvas_overlays(&self) -> impl Iterator<Item = &OverlayElement> {
+        self.overlays
+            .all_elements()
+            .chain(self.annotations.overlays.iter())
     }
 
     // Render a single overlay element
@@ -1126,82 +1492,25 @@ impl Render for PrimaryViewer {
 
         let img = img(self.display_image.clone())
             .use_nearest_filter(true)
-            .object_fit(gpui::ObjectFit::Fill)
+            .object_fit(ObjectFit::Fill)
             .size_full();
 
         let coords = img.coords.clone();
         self.img_coords = coords;
 
-        let mouse_down_sender = self.command_sender.clone();
-
-        let mut img = img.on_mouse_down(
-            gpui::MouseButton::Left,
-            cx.listener({
-                move |this: &mut Self,
-                      event: &MouseDownEvent,
-                      _window: &mut Window,
-                      _: &mut Context<Self>| {
-                    let mouse_x = event.position.x;
-                    let mouse_y = event.position.y;
-
-                    if let Some((image_x, image_y)) =
-                        this.screen_to_image_coords(f32::from(mouse_x), f32::from(mouse_y))
-                    {
-                        // Send both interaction start (for lasso) and click (for place/delete)
-                        if let Err(e) = mouse_down_sender
-                            .send(PipelineCommand::InteractionStart(image_x, image_y))
-                        {
-                            eprintln!("Error sending interaction start: {e}");
-                        }
-                        if let Err(e) =
-                            mouse_down_sender.send(PipelineCommand::HandleClick(image_x, image_y))
-                        {
-                            eprintln!("Error sending click event: {e}");
-                        }
-                    } else {
-                        eprintln!("Could not convert screen coordinates to image coordinates");
-                    }
-                }
-            }),
-        );
-
-        img = img.on_mouse_move(cx.listener(
-            move |this: &mut Self,
-                  event: &MouseMoveEvent,
-                  _window: &mut Window,
-                  _cx: &mut Context<Self>| {
-                let mouse_x = event.position.x;
-                let mouse_y = event.position.y;
-
-                if let Some((image_x, image_y)) =
-                    this.screen_to_image_coords(f32::from(mouse_x), f32::from(mouse_y))
-                {
-                    let _ = this
-                        .command_sender
-                        .send(PipelineCommand::InteractionMove(image_x, image_y));
-                }
-            },
-        ));
-
-        let img = img.on_mouse_up_out(
-            gpui::MouseButton::Left,
-            cx.listener(|this, _, _, _| {
-                let _ = this.command_sender.send(PipelineCommand::InteractionEnd);
-            }),
-        );
-        let img = img.on_mouse_up(
-            gpui::MouseButton::Left,
-            cx.listener(
-                move |this: &mut Self,
-                      _event: &MouseUpEvent,
-                      _window: &mut Window,
-                      _cx: &mut Context<Self>| {
-                    if let Err(e) = this.command_sender.send(PipelineCommand::InteractionEnd) {
-                        eprintln!("Error sending interaction end: {e}");
-                    }
-                },
-            ),
-        );
+        let img = img
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::start_canvas_gesture))
+            .on_mouse_move(cx.listener(Self::move_canvas_gesture))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseUpEvent, _, _| {
+                    this.end_canvas_gesture(Some(event.position));
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.end_canvas_gesture(None)),
+            );
         let canvas = div()
             .id("image-canvas")
             .relative()
@@ -1210,10 +1519,10 @@ impl Render for PrimaryViewer {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .bg(gui::theme::CANVAS)
+            .bg(theme::CANVAS)
             .overflow_hidden()
             .on_mouse_down(
-                gpui::MouseButton::Left,
+                MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.focus_handle.focus(window, cx);
                 }),
@@ -1234,7 +1543,7 @@ impl Render for PrimaryViewer {
                     .detach();
                 },
             ))
-            .when(self.image_loaded, |el| {
+            .when(self.canvas_target.is_some(), |el| {
                 el.child(
                     div()
                         .absolute()
@@ -1249,14 +1558,13 @@ impl Render for PrimaryViewer {
                         // One layout establishes the image and every annotation's pixel grid.
                         .child(img)
                         .children(
-                            self.overlays
-                                .all_elements()
+                            self.iter_canvas_overlays()
                                 .enumerate()
                                 .map(|element| self.render_overlay_element(element)),
                         ),
                 )
             })
-            .when(!self.image_loaded, |el| {
+            .when(self.canvas_target.is_none(), |el| {
                 el.child(
                     div()
                         .size_full()
@@ -1271,28 +1579,31 @@ impl Render for PrimaryViewer {
                 )
             })
             .child(render_toast_stack(&self.toasts, cx))
-            .when(self.image_loaded && !self.output_is_current, |el| {
-                el.child(
-                    div()
-                        .absolute()
-                        .top(px(9.))
-                        .left(px(10.))
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(gpui::Rgba {
-                            a: 0.85,
-                            ..gui::theme::CANVAS
-                        })
-                        .text_xs()
-                        .text_color(gui::theme::WARNING)
-                        .child(Icon::warning().color(gui::theme::WARNING))
-                        .child("Out of date"),
-                )
-            })
+            .when(
+                self.canvas_target.is_some() && !self.output_is_current,
+                |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(9.))
+                            .left(px(10.))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(Rgba {
+                                a: 0.85,
+                                ..theme::CANVAS
+                            })
+                            .text_xs()
+                            .text_color(theme::WARNING)
+                            .child(Icon::warning().color(theme::WARNING))
+                            .child("Out of date"),
+                    )
+                },
+            )
             .child(self.busy_overlay.clone())
             .when_some(activity, |el, activity| {
                 el.child(
@@ -1335,12 +1646,15 @@ impl Render for PrimaryViewer {
             .overflow_hidden()
             .bg(gui::theme::WINDOW_BG)
             .text_color(gui::theme::TEXT)
-            .on_action(cx.listener(Self::handle_open_file))
+            .on_action(cx.listener(|_, _: &OpenFile, window, cx| {
+                Self::open_file_dialog(window, cx);
+            }))
             .on_action(cx.listener(Self::handle_save_image))
             .on_action(cx.listener(Self::handle_zoom_in))
             .on_action(cx.listener(Self::handle_zoom_out))
             .on_action(cx.listener(Self::fit_image))
             .on_action(cx.listener(Self::toggle_sidebar))
+            .on_action(cx.listener(Self::handle_show_annotations))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if this.layout.resizing_sidebar {
                     if event.dragging() {
@@ -1371,6 +1685,7 @@ impl Render for PrimaryViewer {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .child(self.render_canvas_toolbar(cx))
                     .child(
                         div()
                             .flex()
@@ -1406,13 +1721,7 @@ impl Render for PrimaryViewer {
                                     }),
                                 ),
                         )
-                        .child(
-                            div()
-                                .w(px(self.layout.sidebar_width))
-                                .h_full()
-                                .flex_none()
-                                .child(self.sidebar.clone()),
-                        )
+                        .child(self.render_workspace_sidebar(cx))
                     }),
             )
             // Paint the importer and command palette over the complete workspace.
@@ -1477,8 +1786,6 @@ fn main() -> Result<()> {
             panic::resume_unwind(e.into_panic());
         }
     });
-
-    let image_directory: Arc<RwLock<Option<PathBuf>>> = Arc::new(RwLock::new(None));
 
     // GPUI drives its own event loop. Running it inside a single Tokio poll exhausts
     // that poll's cooperative budget and stalls the UI's channel receivers.
@@ -1551,12 +1858,11 @@ fn main() -> Result<()> {
             let img_frames = vec![frame];
             let img_data = Arc::new(RenderImage::new(img_frames));
 
-            let primary_viewer_image_dir = image_directory.clone();
             let main_window = cx.open_window(window_options, |window, cx| {
                 let sidebar = cx.new(|cx| ToolSidebar::new(view_sender.clone(), window, cx));
                 let hyperstack_bar = cx.new(HyperstackBar::new);
-                let commands =
-                    commands::install(cx, &sidebar, view_sender.clone(), image_directory.clone());
+                let annotation_panel = cx.new(|cx| AnnotationPanel::new(view_sender.clone(), cx));
+                let commands = commands::install(cx, &sidebar, view_sender.clone());
                 let raw_primary_viewer = PrimaryViewer {
                     focus_handle: cx.focus_handle(),
                     zoom_level: 1.0,
@@ -1573,13 +1879,15 @@ fn main() -> Result<()> {
                     output_is_current: false,
                     img_coords: Arc::new(RwLock::new(None)),
                     overlays: OverlayCollection::new(),
+                    annotations: Arc::default(),
+                    segmentation_labeling: false,
+                    canvas_target: None,
+                    canvas_gesture: None,
                     annotation_images: HashMap::new(),
                     snap_target: None,
                     toasts: vec![],
                     lost_channels_toast: None,
                     last_viewport_size: None,
-                    image_directory: primary_viewer_image_dir,
-                    image_loaded: false,
                     pan_loop_running: false,
                     activity: None,
                     activity_epoch: 0,
@@ -1588,18 +1896,29 @@ fn main() -> Result<()> {
                     focus_before_palette: None,
                     commands,
                     sidebar: sidebar.clone(),
+                    annotation_panel: annotation_panel.clone(),
                     importer: None,
                     hyperstack_bar: hyperstack_bar.clone(),
                     shape: Shape::default(),
-                    load_generation: None,
                     layout: WorkspaceLayout::default(),
                 };
 
                 let viewer = cx.new(|cx| {
                     cx.subscribe(
+                        &annotation_panel,
+                        |_, _, _: &AnnotationPanelEvent, cx| cx.notify(),
+                    )
+                    .detach();
+                    cx.subscribe(
                         &sidebar,
                         |viewer: &mut PrimaryViewer, _, _: &ToolSelected, cx| {
                             viewer.layout.sidebar_visible = true;
+                            if viewer.layout.sidebar_tab != SidebarTab::Pipeline {
+                                viewer
+                                    .annotation_panel
+                                    .update(cx, AnnotationPanel::cancel_rename);
+                            }
+                            viewer.layout.sidebar_tab = SidebarTab::Pipeline;
                             viewer.pressed_keys.clear();
                             cx.notify();
                         },
@@ -1608,7 +1927,9 @@ fn main() -> Result<()> {
                     cx.subscribe(
                         &hyperstack_bar,
                         |viewer: &mut PrimaryViewer, _, event: &ViewSelected, _| {
-                            let Some(load_generation) = viewer.load_generation else {
+                            let Some(load_generation) =
+                                viewer.canvas_target.map(|target| target.load_generation)
+                            else {
                                 return;
                             };
                             if let Err(e) =

@@ -13,7 +13,6 @@ pub enum ButtonVariant {
     Secondary,
     Primary,
     Success,
-    Danger,
     /// Compact red cross for removal actions; provide an accessible label.
     Delete,
     Ghost,
@@ -26,9 +25,7 @@ impl ButtonVariant {
             Self::Secondary => (theme::CONTROL, theme::CONTROL_HOVER, theme::CONTROL_ACTIVE),
             Self::Primary => (theme::ACCENT, theme::ACCENT_HOVER, theme::ACCENT_ACTIVE),
             Self::Success => (theme::SUCCESS, theme::SUCCESS_HOVER, theme::SUCCESS_ACTIVE),
-            Self::Danger | Self::Delete => {
-                (theme::DANGER, theme::DANGER_HOVER, theme::DANGER_ACTIVE)
-            }
+            Self::Delete => (theme::DANGER, theme::DANGER_HOVER, theme::DANGER_ACTIVE),
             Self::Ghost => (
                 gpui::transparent_black().into(),
                 theme::CONTROL_HOVER,
@@ -194,10 +191,7 @@ impl RenderOnce for Button {
         let (background, hover, active) = variant.colors();
         let colored = matches!(
             variant,
-            ButtonVariant::Primary
-                | ButtonVariant::Success
-                | ButtonVariant::Danger
-                | ButtonVariant::Delete
+            ButtonVariant::Primary | ButtonVariant::Success | ButtonVariant::Delete
         );
         self.element
             .role(gpui::Role::Button)

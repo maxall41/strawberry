@@ -9,13 +9,11 @@ use strawberry_types::ToolState;
 
 pub mod compositor;
 pub mod contrast;
-pub mod counter;
 pub mod decomposer;
 pub mod difference_of_gaussians;
 pub mod gaussian_blur;
 pub mod local_maxima;
 pub mod morphology;
-pub mod nervetracer;
 pub mod object_size_filter;
 pub mod rolling_ball;
 pub mod sobel;

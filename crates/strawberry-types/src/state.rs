@@ -1,4 +1,4 @@
-use crate::{BgraColor, Position, RgbColor, Shape};
+use super::{BgraColor, Position, RgbColor};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
@@ -12,29 +12,6 @@ use std::{
 use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, InferenceConfig};
 use strawberry_processing::threshold::AutoThresholdMethod;
 use strawberry_processing::{local_maxima::ThresholdType, morphology::MorphologyOperation};
-
-// Counter-specific types
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CountData {
-    pub position: (u64, u64), // X, Y
-    pub size: u16,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum CounterMode {
-    #[default]
-    Manual,
-    Auto,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub enum CounterTool {
-    #[default]
-    Place,
-    Delete,
-    LassoDelete,
-    Review,
-}
 
 // Individual tool states
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,49 +58,6 @@ impl Default for DifferenceOfGaussiansState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrayscaleState {
     pub is_enabled: bool,
-}
-
-type PathSegment = Vec<(u64, u64)>;
-type Path = Vec<PathSegment>;
-
-/// Paths traced on one position.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PositionTraces {
-    pub paths: Vec<Path>,
-    pub current_path_segments: Vec<PathSegment>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct NerveTracerState {
-    pub is_enabled: bool,
-    /// Traces are saved only to dedicated trace files, never to pipeline archives.
-    #[serde(skip)]
-    pub traces: PerPosition<PositionTraces>,
-    #[serde(skip)]
-    pub first_point: Option<(u64, u64)>,
-    #[serde(alias = "selected_layer", alias = "selected_image_index")]
-    pub selected_channel: usize,
-    /// Shape of the images being traced, which numbers trace positions in files.
-    #[serde(skip)]
-    pub shape: Shape,
-}
-
-impl NerveTracerState {
-    /// Return the committed paths traced on the selected position.
-    #[must_use]
-    pub fn get_paths(&self) -> &[Path] {
-        self.traces
-            .get_selected()
-            .map_or(&[], |traces| traces.paths.as_slice())
-    }
-
-    /// Return the uncommitted segments traced on the selected position.
-    #[must_use]
-    pub fn get_current_path_segments(&self) -> &[PathSegment] {
-        self.traces
-            .get_selected()
-            .map_or(&[], |traces| traces.current_path_segments.as_slice())
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -209,158 +143,9 @@ pub struct ThresholdState {
     pub auto_method: AutoThresholdMethod,
 }
 
-// TOML table keys are strings, including numeric count-type IDs.
-/// Deserialize numeric or string count-type keys, rejecting duplicate IDs.
-fn deserialize_count_type_map<'de, D, V>(
-    deserializer: D,
-) -> std::result::Result<HashMap<u16, V>, D::Error>
-where
-    D: Deserializer<'de>,
-    V: Deserialize<'de>,
-{
-    let entries = HashMap::<serde_value::Value, V>::deserialize(deserializer)?;
-    let mut result = HashMap::with_capacity(entries.len());
-    for (key, value) in entries {
-        let id = match key {
-            serde_value::Value::String(text) => text.parse().map_err(D::Error::custom)?,
-            numeric => u16::deserialize(numeric).map_err(D::Error::custom)?,
-        };
-        if result.insert(id, value).is_some() {
-            return Err(D::Error::custom("Duplicate count type ID"));
-        }
-    }
-    Ok(result)
-}
-
-/// Values kept separately for each X, Y, Z, T position.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PerPosition<T> {
-    // Tool state is cloned for every published snapshot, so the map is shared; each value is
-    // shared too, so editing one position copies only that position's value.
-    positions: Arc<BTreeMap<Position, Arc<T>>>,
-    selected: Position,
-}
-
-impl<T> Default for PerPosition<T> {
-    /// Create an empty collection with the first position selected.
-    fn default() -> Self {
-        Self {
-            positions: Arc::default(),
-            selected: Position::default(),
-        }
-    }
-}
-
-impl<T: Clone + Default> PerPosition<T> {
-    /// Return the selected position.
-    #[must_use]
-    pub const fn get_selected_position(&self) -> Position {
-        self.selected
-    }
-
-    /// Select the position that subsequent edits apply to.
-    pub const fn select(&mut self, position: Position) {
-        self.selected = position;
-    }
-
-    /// Return the selected position's value, if one has been recorded.
-    #[must_use]
-    pub fn get_selected(&self) -> Option<&T> {
-        self.positions.get(&self.selected).map(Arc::as_ref)
-    }
-
-    /// Return the selected position's value, creating an empty one if needed.
-    pub fn get_selected_mut(&mut self) -> &mut T {
-        self.get_position_mut(self.selected)
-    }
-
-    /// Return a position's value, creating an empty one if needed.
-    pub fn get_position_mut(&mut self, position: Position) -> &mut T {
-        Arc::make_mut(
-            Arc::make_mut(&mut self.positions)
-                .entry(position)
-                .or_default(),
-        )
-    }
-
-    /// Iterate over recorded positions and their values in frame-major order.
-    pub fn iter(&self) -> impl Iterator<Item = (Position, &T)> {
-        self.positions
-            .iter()
-            .map(|(&position, value)| (position, value.as_ref()))
-    }
-
-    /// Iterate over the recorded positions on the selected position's mosaic tile, in
-    /// frame-major order.
-    pub fn iter_selected_tile(&self) -> impl Iterator<Item = (Position, &T)> {
-        let selected = self.selected;
-        self.iter()
-            .filter(move |(position, _)| position.shares_tile_with(selected))
-    }
-
-    /// Iterate mutably over every recorded position's value.
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        Arc::make_mut(&mut self.positions)
-            .values_mut()
-            .map(Arc::make_mut)
-    }
-
-    /// Replace the values of the given positions, keeping every other position's value.
-    pub fn replace_positions(&mut self, values: impl IntoIterator<Item = (Position, T)>) {
-        let positions = Arc::make_mut(&mut self.positions);
-        for (position, value) in values {
-            positions.insert(position, Arc::new(value));
-        }
-    }
-
-    /// Remove every position's value, keeping the selected position.
-    pub fn clear(&mut self) {
-        self.positions = Arc::default();
-    }
-}
-
-/// Counts placed on, or detected in, one position.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PositionCounts {
-    pub manual: HashMap<u16, Vec<CountData>>,
-    pub auto: Vec<CountData>,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CounterState {
     pub is_enabled: bool,
-    #[serde(skip)]
-    pub counts: PerPosition<PositionCounts>,
-    /// Shape of the images being counted, which numbers count positions in files.
-    #[serde(skip)]
-    pub shape: Shape,
-    pub mode: CounterMode,
-    pub active_tool: Option<CounterTool>,
-    pub active_count_type: Option<u16>,
-    #[serde(deserialize_with = "deserialize_count_type_map")]
-    pub count_type_visibility: HashMap<u16, bool>,
-    pub review_current_index: usize,
-    #[serde(deserialize_with = "deserialize_count_type_map")]
-    pub count_type_names: HashMap<u16, String>,
-}
-
-impl CounterState {
-    /// Return the selected position's manual counts of one type.
-    #[must_use]
-    pub fn get_manual_counts(&self, count_type: u16) -> &[CountData] {
-        self.counts
-            .get_selected()
-            .and_then(|counts| counts.manual.get(&count_type))
-            .map_or(&[], Vec::as_slice)
-    }
-
-    /// Return the counts detected in the selected position.
-    #[must_use]
-    pub fn get_auto_counts(&self) -> &[CountData] {
-        self.counts
-            .get_selected()
-            .map_or(&[], |counts| counts.auto.as_slice())
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -928,7 +713,7 @@ impl Default for AutomaticSegmentationState {
 /// Aggregated tool state enum
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToolState {
-    AutomaticSegmentationState(crate::AutomaticSegmentationState),
+    AutomaticSegmentationState(Box<AutomaticSegmentationState>),
     CompositorState(CompositorState),
     ContrastState(ContrastState),
     DifferenceOfGaussiansState(DifferenceOfGaussiansState),
@@ -940,10 +725,10 @@ pub enum ToolState {
     RollingBallState(RollingBallState),
     SobelState(SobelState),
     ThresholdState(ThresholdState),
+    #[serde(alias = "AutomaticCounterState")]
     CounterState(CounterState),
     DecomposerState(DecomposerState),
     WatershedState(WatershedState),
-    NerveTracerState(NerveTracerState),
 }
 
 /// Object-safe loading into detached candidate instances.

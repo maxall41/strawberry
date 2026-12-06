@@ -1,7 +1,10 @@
 use core::fmt;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use crate::{ChannelCaching, ChannelHandling, Position, ToolChannels};
+use super::{
+    AnnotationGrid, AnnotationRecords, ChannelCaching, ChannelHandling, ImageCollection,
+    PipelineObjectMessage, Position, Shape, ToolChannels,
+};
 
 /// Coalesces processing requests at the earliest requested tool index.
 #[derive(Default)]
@@ -38,7 +41,6 @@ pub enum BackendToolType {
     Threshold,
     Watershed,
     Decomposer,
-    NerveTracer,
 }
 
 impl BackendToolType {
@@ -61,23 +63,21 @@ impl BackendToolType {
             Self::Threshold => "Threshold",
             Self::Watershed => "Watershed",
             Self::Decomposer => "Decomposer",
-            Self::NerveTracer => "Nerve Tracer",
         }
     }
 
     /// Return whether this kind takes a channel selection and, if it does, how it caches.
     ///
-    /// The Compositor, Decomposer, Nerve Tracer and Automatic Segmentation index channels
+    /// The Compositor, Decomposer, and Automatic Segmentation index channels
     /// themselves, so they receive the whole input. The Counter merges detections across its
     /// channels, so it caches them together. The other tools process each plane on its own, so
     /// they cache each channel separately.
     #[must_use]
     pub const fn get_channel_handling(&self) -> ChannelHandling {
         match self {
-            Self::AutomaticSegmentation
-            | Self::Compositor
-            | Self::Decomposer
-            | Self::NerveTracer => ChannelHandling::WholeInput,
+            Self::AutomaticSegmentation | Self::Compositor | Self::Decomposer => {
+                ChannelHandling::WholeInput
+            }
             Self::Counter => ChannelHandling::Selected(ChannelCaching::Together),
             Self::Contrast
             | Self::DifferenceOfGaussians
@@ -90,6 +90,51 @@ impl BackendToolType {
             | Self::Sobel
             | Self::Threshold
             | Self::Watershed => ChannelHandling::Selected(ChannelCaching::Separately),
+        }
+    }
+
+    /// Return the serialized pipeline-archive state tag for this tool kind.
+    #[must_use]
+    pub const fn get_state_tag(&self) -> &'static str {
+        match self {
+            Self::AutomaticSegmentation => "AutomaticSegmentationState",
+            Self::Compositor => "CompositorState",
+            Self::Counter => "CounterState",
+            Self::Contrast => "ContrastState",
+            Self::DifferenceOfGaussians => "DifferenceOfGaussiansState",
+            Self::GaussianBlur => "GaussianBlurState",
+            Self::Grayscale => "GrayscaleState",
+            Self::LocalMaxima => "LocalMaximaState",
+            Self::Morphology => "MorphologyState",
+            Self::ObjectSizeFilter => "ObjectSizeFilterState",
+            Self::RollingBall => "RollingBallState",
+            Self::Sobel => "SobelState",
+            Self::Threshold => "ThresholdState",
+            Self::Watershed => "WatershedState",
+            Self::Decomposer => "DecomposerState",
+        }
+    }
+
+    /// Resolve a serialized pipeline-archive state tag into its tool kind.
+    #[must_use]
+    pub fn from_state_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "AutomaticSegmentationState" => Some(Self::AutomaticSegmentation),
+            "CompositorState" => Some(Self::Compositor),
+            "ContrastState" => Some(Self::Contrast),
+            "CounterState" | "AutomaticCounterState" => Some(Self::Counter),
+            "DecomposerState" => Some(Self::Decomposer),
+            "DifferenceOfGaussiansState" => Some(Self::DifferenceOfGaussians),
+            "GaussianBlurState" => Some(Self::GaussianBlur),
+            "GrayscaleState" => Some(Self::Grayscale),
+            "LocalMaximaState" => Some(Self::LocalMaxima),
+            "MorphologyState" => Some(Self::Morphology),
+            "ObjectSizeFilterState" => Some(Self::ObjectSizeFilter),
+            "RollingBallState" => Some(Self::RollingBall),
+            "SobelState" => Some(Self::Sobel),
+            "ThresholdState" => Some(Self::Threshold),
+            "WatershedState" => Some(Self::Watershed),
+            _ => None,
         }
     }
 }
@@ -144,37 +189,6 @@ pub struct PipelineState {
     pub selected_tool: Option<ToolId>,
 }
 
-/// Where annotations read from a file are placed among the loaded positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnnotationPlacement {
-    /// Place every annotation on the current position.
-    CurrentPosition,
-    /// Place each annotation on the position its slice number refers to on the current tile.
-    SplitByPosition,
-}
-
-impl AnnotationPlacement {
-    /// Return the position an annotation saved on `saved` loads onto while `selected` is shown.
-    #[must_use]
-    pub const fn get_target(self, selected: Position, saved: Position) -> Position {
-        match self {
-            Self::CurrentPosition => selected,
-            Self::SplitByPosition => saved,
-        }
-    }
-
-    /// Create the map that gathers imported annotations by target position. Loading onto the
-    /// current position starts it with that position empty, so the import replaces the
-    /// position's annotations even when the file holds none.
-    #[must_use]
-    pub fn create_import_map<T: Default>(self, selected: Position) -> HashMap<Position, T> {
-        match self {
-            Self::CurrentPosition => HashMap::from([(selected, T::default())]),
-            Self::SplitByPosition => HashMap::new(),
-        }
-    }
-}
-
 /// Controls which planes should be exported
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportScope {
@@ -188,9 +202,51 @@ pub enum ExportScope {
 
 #[derive(Debug, Clone)]
 pub enum ToolInput {
-    Message(crate::PipelineObjectMessage),
+    Message(PipelineObjectMessage),
     HandleClick(u64, u64),
     InteractionStart(u64, u64),
     InteractionMove(u64, u64),
     InteractionEnd,
+}
+
+/// Output produced and cached by a single pipeline stage run.
+#[derive(Clone)]
+pub struct StageOutput {
+    pub images: ImageCollection,
+    pub derived: Option<Arc<AnnotationRecords>>,
+}
+
+impl StageOutput {
+    /// Wrap processed images with no derived annotation records.
+    #[must_use]
+    pub const fn new(images: ImageCollection) -> Self {
+        Self {
+            images,
+            derived: None,
+        }
+    }
+
+    /// Wrap processed images together with image-derived annotation records.
+    #[must_use]
+    pub fn with_annotations(images: ImageCollection, records: AnnotationRecords) -> Self {
+        Self {
+            images,
+            derived: Some(Arc::new(records)),
+        }
+    }
+}
+
+/// Grid coordinate space and stack shape shared by a stage input or output frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputGeometry {
+    pub grid: AnnotationGrid,
+    pub shape: Shape,
+}
+
+impl InputGeometry {
+    /// Return whether this geometry's stack contains the given position.
+    #[must_use]
+    pub const fn contains_position(self, position: Position) -> bool {
+        self.shape.contains_position(position)
+    }
 }
