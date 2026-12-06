@@ -1,8 +1,19 @@
 //! Reusable floating-point GPU filters. Values are never clipped to display range.
-use crate::GpuImageProcessor;
-use anyhow::{Result, ensure};
+use crate::{
+    GpuImageProcessor, PooledBuffer, ReadbackBuffer, TrackedEncoder, buffer_size,
+    gaussian_blur::GaussianKernel, pixel_count,
+};
+use anyhow::{Context, Result, ensure};
+use image::RgbaImage;
 use std::{borrow::Cow, sync::Arc};
-use wgpu::{CommandEncoderDescriptor, PipelineCompilationOptions};
+use wgpu::BufferUsages;
+
+/// Bytes per pixel of one floating-point plane.
+pub(crate) const PLANE_BYTES_PER_PIXEL: u64 = 4;
+/// Membrane projection writes one plane per projection.
+const MEMBRANE_PLANES: u64 = 6;
+/// Bytes per pixel of the largest buffer a batch allocates: the membrane projection planes.
+pub(crate) const MAX_BATCH_BYTES_PER_PIXEL: u64 = MEMBRANE_PLANES * PLANE_BYTES_PER_PIXEL;
 
 /// Channel to extract from internal BGRA pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -13,26 +24,14 @@ pub enum FilterChannel {
     Blue,
 }
 
-#[derive(Clone, Copy)]
-enum FilterOperation {
-    Channel,
-    Gaussian,
-    Sobel,
-    DifferenceOfGaussians,
-    HessianEigenvalues,
-    MembraneProjections,
-}
-
-impl FilterOperation {
-    /// Return the shader operation identifier for this filter.
-    const fn code(self) -> u32 {
+impl FilterChannel {
+    /// Return the identifier the channel shader uses for this channel.
+    const fn get_shader_code(self) -> u32 {
         match self {
-            Self::Channel => 0,
-            Self::Gaussian => 1,
-            Self::Sobel => 2,
-            Self::DifferenceOfGaussians => 3,
-            Self::HessianEigenvalues => 4,
-            Self::MembraneProjections => 5,
+            Self::Luminance => 0,
+            Self::Red => 1,
+            Self::Green => 2,
+            Self::Blue => 3,
         }
     }
 }
@@ -42,27 +41,47 @@ impl FilterOperation {
 struct Params {
     width: u32,
     height: u32,
-    operation: u32,
+    radius: u32,
     channel: u32,
-    sigma: f32,
-    radius: f32,
-    pad: [u32; 2],
 }
 
-pub struct GpuFloatFilters {
-    gpu: Arc<GpuImageProcessor>,
-    pipeline: wgpu::ComputePipeline,
-    membrane_kernels: Vec<f32>,
+/// One floating-point plane held in a pooled GPU buffer, which returns to the pool when the
+/// last copy is dropped.
+#[derive(Clone)]
+pub(crate) struct GpuPlane<'a>(ReadbackBuffer<'a>);
+
+/// Consecutive floating-point planes held in one pooled GPU buffer.
+pub(crate) struct GpuPlanes<'a>(pub(crate) ReadbackBuffer<'a>);
+
+impl<'a> From<GpuPlane<'a>> for GpuPlanes<'a> {
+    /// Treat a single plane as a group of one for readback.
+    fn from(plane: GpuPlane<'a>) -> Self {
+        Self(plane.0)
+    }
 }
-impl GpuFloatFilters {
-    /// # Errors
-    /// Returns an error if GPU resources cannot be initialized.
-    pub async fn new(gpu: Arc<GpuImageProcessor>) -> Result<Self> {
+
+/// Packed internal BGRA pixels held in a pooled GPU buffer.
+pub(crate) struct GpuPixels<'a>(pub(crate) PooledBuffer<'a>);
+
+/// One compute pipeline per filter entry point; the entry points share the shader's helpers.
+struct FilterPipelines {
+    channel: wgpu::ComputePipeline,
+    gaussian_rows: wgpu::ComputePipeline,
+    gaussian_columns: wgpu::ComputePipeline,
+    sobel: wgpu::ComputePipeline,
+    hessian: wgpu::ComputePipeline,
+    difference: wgpu::ComputePipeline,
+    membrane: wgpu::ComputePipeline,
+    pack_gray: wgpu::ComputePipeline,
+}
+
+impl FilterPipelines {
+    /// Compile the filter shader and create a pipeline for each of its entry points.
+    async fn new(gpu: &GpuImageProcessor) -> Result<Self> {
         let shader = gpu
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Floating point filters"),
                 source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(concat!(
-                    include_str!("shaders/gaussian_blur_math.wgsl"),
                     include_str!("shaders/sobel_math.wgsl"),
                     include_str!("shaders/hessian_math.wgsl"),
                     include_str!("shaders/difference_of_gaussians.wgsl"),
@@ -70,281 +89,300 @@ impl GpuFloatFilters {
                 ))),
             })
             .await?;
-        let pipeline = gpu
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Floating point filters"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
-            })
-            .await?;
+        let create_pipeline = async |entry_point| {
+            gpu.create_entry_point_pipeline(&shader, None, entry_point, entry_point)
+                .await
+        };
         Ok(Self {
-            gpu,
-            pipeline,
-            membrane_kernels: membrane_kernels(),
+            channel: create_pipeline("channel").await?,
+            gaussian_rows: create_pipeline("gaussian_rows").await?,
+            gaussian_columns: create_pipeline("gaussian_columns").await?,
+            sobel: create_pipeline("sobel").await?,
+            hessian: create_pipeline("hessian").await?,
+            difference: create_pipeline("difference").await?,
+            membrane: create_pipeline("membrane").await?,
+            pack_gray: create_pipeline("pack_gray").await?,
         })
     }
-    /// Dispatch a floating-point filter and read back its output planes.
-    async fn run(
-        &self,
-        (width, height): (u32, u32),
-        input: &[u8],
-        second: &[f32],
-        operation: FilterOperation,
-        channel: u32,
-        sigma: f32,
-    ) -> Result<Vec<f32>> {
-        let count = crate::pixel_count(width, height)?;
-        ensure!(
-            count > 0
-                && input.len()
-                    == count
-                        .checked_mul(4)
-                        .ok_or_else(|| anyhow::anyhow!("Image too large"))?,
-            "Invalid filter input"
-        );
-        let bytes_per_pixel = match operation {
-            FilterOperation::MembraneProjections => 24,
-            _ => 4,
-        };
-        let bytes = crate::buffer_size(count, bytes_per_pixel)?;
-        ensure!(
-            bytes <= self.gpu.device.limits().max_storage_buffer_binding_size,
-            "Tile exceeds GPU buffer limits"
-        );
-        let a = self
-            .gpu
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: input,
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-            .await?;
-        let dummy = [0.0f32];
-        let b = self
-            .gpu
-            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: None,
-                contents: bytemuck::cast_slice(if second.is_empty() { &dummy } else { second }),
-                usage: wgpu::BufferUsages::STORAGE,
-            })
-            .await?;
-        let out = self
-            .gpu
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            })
-            .await?;
-        let staging = self
-            .gpu
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: None,
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            })
-            .await?;
-        let params = self
-            .gpu
-            .create_uniform_buffer(&Params {
-                width,
-                height,
-                operation: operation.code(),
-                channel,
-                sigma,
-                radius: (sigma * 3.0).ceil(),
-                pad: [0; 2],
-            })
-            .await?;
-        let group = self
-            .gpu
-            .create_buffer_bind_group(
-                &self.pipeline,
-                &[&params, &out, &a, &b],
-                "Floating point filter bindings",
-            )
-            .await?;
-        let mut encoder = self
-            .gpu
-            .create_command_encoder(&CommandEncoderDescriptor::default())
-            .await?;
-        self.gpu
-            .dispatch_compute_with_encoder(
-                &mut encoder,
-                &self.pipeline,
-                &group,
-                width,
-                height,
-                "Float filter",
-            )
-            .await?;
-        self.gpu
-            .copy_buffer(&mut encoder, &out, &staging, bytes)
-            .await?;
-        self.gpu.submit(encoder).await?;
-        self.gpu.read_mapped_buffer(&staging).await
-    }
-    /// Extract luminance or a color channel from internal BGRA pixels.
+}
+
+pub struct GpuFloatFilters {
+    gpu: Arc<GpuImageProcessor>,
+    pipelines: FilterPipelines,
+    /// Line-kernel offsets, uploaded to a pooled buffer by each membrane projection.
+    membrane_kernels: Vec<f32>,
+}
+impl GpuFloatFilters {
     /// # Errors
-    /// Returns an error if input dimensions or parameters are invalid, or GPU processing fails.
-    pub async fn channel(
-        &self,
-        image: &image::RgbaImage,
-        channel: FilterChannel,
-    ) -> Result<Vec<f32>> {
-        let channel = match channel {
-            FilterChannel::Luminance => 0,
-            FilterChannel::Red => 1,
-            FilterChannel::Green => 2,
-            FilterChannel::Blue => 3,
-        };
-        self.run(
-            image.dimensions(),
-            image.as_raw(),
-            &[],
-            FilterOperation::Channel,
-            channel,
-            1.0,
-        )
-        .await
-    }
-    /// # Errors
-    /// Returns an error if input dimensions or parameters are invalid, or GPU processing fails.
-    pub async fn membrane_projections(
-        &self,
-        width: u32,
-        height: u32,
-        input: &[f32],
-    ) -> Result<[Vec<f32>; 6]> {
-        let values = self
-            .run(
-                (width, height),
-                bytemuck::cast_slice(input),
-                &self.membrane_kernels,
-                FilterOperation::MembraneProjections,
-                0,
-                1.0,
-            )
-            .await?;
-        let count = crate::pixel_count(width, height)?;
-        let mut projections = [const { Vec::new() }; 6];
-        for (plane, values) in projections.iter_mut().zip(values.chunks_exact(count)) {
-            *plane = values.to_vec();
-        }
-        Ok(projections)
+    /// Returns an error if GPU resources cannot be initialized.
+    pub async fn new(gpu: Arc<GpuImageProcessor>) -> Result<Self> {
+        Ok(Self {
+            pipelines: FilterPipelines::new(&gpu).await?,
+            gpu,
+            membrane_kernels: create_membrane_kernels(),
+        })
     }
 
+    /// Return the processor that compiled the filters.
+    pub(crate) fn get_gpu(&self) -> &GpuImageProcessor {
+        &self.gpu
+    }
+
+    /// Start recording filters over `width` × `height` planes into `encoder`.
+    ///
     /// # Errors
-    /// Returns an error if input dimensions or parameters are invalid, or GPU processing fails.
-    pub async fn gaussian(
-        &self,
+    /// Returns an error if the planes are empty or exceed GPU buffer limits.
+    pub(crate) fn begin_batch<'a, 'e>(
+        &'a self,
+        encoder: &'e mut TrackedEncoder<'a>,
         width: u32,
         height: u32,
-        input: &[f32],
+    ) -> Result<FilterBatch<'a, 'e>> {
+        let pixels = pixel_count(width, height)?;
+        ensure!(pixels > 0, "Invalid filter input");
+        let plane_bytes = buffer_size(pixels, PLANE_BYTES_PER_PIXEL)?;
+        ensure!(
+            plane_bytes <= self.gpu.device.limits().max_storage_buffer_binding_size,
+            "Tile exceeds GPU buffer limits"
+        );
+        Ok(FilterBatch {
+            filters: self,
+            encoder,
+            width,
+            height,
+            plane_bytes,
+        })
+    }
+}
+
+/// Filters recorded into one command encoder. Intermediate planes stay on the GPU until the
+/// encoder's owner submits it and reads the outputs back.
+pub(crate) struct FilterBatch<'a, 'e> {
+    filters: &'a GpuFloatFilters,
+    encoder: &'e mut TrackedEncoder<'a>,
+    width: u32,
+    height: u32,
+    plane_bytes: u64,
+}
+
+impl<'a> FilterBatch<'a, '_> {
+    /// Uniforms for a pass over the batch's planes with no radius or channel.
+    const fn create_params(&self) -> Params {
+        Params {
+            width: self.width,
+            height: self.height,
+            radius: 0,
+            channel: 0,
+        }
+    }
+
+    /// Upload internal BGRA pixels with the batch's dimensions.
+    pub(crate) async fn upload_pixels(&self, image: &RgbaImage) -> Result<GpuPixels<'a>> {
+        ensure!(
+            image.dimensions() == (self.width, self.height),
+            "Filter image dimensions differ"
+        );
+        Ok(GpuPixels(
+            self.filters.gpu.create_input_buffer(image).await?,
+        ))
+    }
+
+    /// Encode one entry point over every pixel into a new pooled buffer of `planes` planes.
+    /// The shader binds the uniforms, then the output, then `inputs` in order.
+    async fn apply_filter(
+        &mut self,
+        pipeline: &wgpu::ComputePipeline,
+        params: Params,
+        planes: u64,
+        inputs: &[&wgpu::Buffer],
+        label: &str,
+    ) -> Result<ReadbackBuffer<'a>> {
+        let gpu = &self.filters.gpu;
+        let size = self
+            .plane_bytes
+            .checked_mul(planes)
+            .context("GPU buffer size overflow")?;
+        ensure!(
+            size <= gpu.device.limits().max_storage_buffer_binding_size,
+            "Tile exceeds GPU buffer limits"
+        );
+        // Any plane may be read back, as segmentation reads its source and intermediate planes.
+        let output = gpu.create_readback_buffer(label, size).await?;
+        // The batch's encoder stays open until submission, so the pool will not hand this
+        // per-pass uniform buffer out again before the pass has run.
+        let uniforms = gpu.create_uniform_buffer(&params).await?;
+        let mut bindings: Vec<&wgpu::Buffer> = vec![&uniforms, &output];
+        bindings.extend_from_slice(inputs);
+        let group = gpu
+            .create_buffer_bind_group(pipeline, &bindings, label)
+            .await?;
+        gpu.dispatch_compute_with_encoder(
+            self.encoder,
+            pipeline,
+            &group,
+            self.width,
+            self.height,
+            label,
+        )
+        .await?;
+        Ok(output)
+    }
+
+    /// Extract luminance or a color channel from internal BGRA pixels.
+    pub(crate) async fn extract_channel(
+        &mut self,
+        pixels: &GpuPixels<'_>,
+        channel: FilterChannel,
+    ) -> Result<GpuPlane<'a>> {
+        let pipelines = &self.filters.pipelines;
+        let params = Params {
+            channel: channel.get_shader_code(),
+            ..self.create_params()
+        };
+        self.apply_filter(
+            &pipelines.channel,
+            params,
+            1,
+            &[&pixels.0],
+            "Extract channel",
+        )
+        .await
+        .map(GpuPlane)
+    }
+
+    /// Blur a plane with a separable Gaussian whose radius is three standard deviations,
+    /// clamping samples to the plane's edges.
+    pub(crate) async fn blur_gaussian(
+        &mut self,
+        plane: &GpuPlane<'_>,
         sigma: f32,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<GpuPlane<'a>> {
         ensure!(
             sigma.is_finite() && (0.1..=64.0).contains(&sigma),
             "Sigma must be between 0.1 and 64"
         );
-        self.run(
-            (width, height),
-            bytemuck::cast_slice(input),
-            &[],
-            FilterOperation::Gaussian,
-            0,
-            sigma,
+        let kernel = GaussianKernel::new(sigma)?;
+        let filters = self.filters;
+        let weights = filters
+            .gpu
+            .create_pooled_buffer_init(
+                "Gaussian weights",
+                bytemuck::cast_slice(&kernel.weights),
+                BufferUsages::STORAGE,
+            )
+            .await?;
+        let params = Params {
+            radius: kernel.radius,
+            ..self.create_params()
+        };
+        let rows = self
+            .apply_filter(
+                &filters.pipelines.gaussian_rows,
+                params,
+                1,
+                &[&plane.0, &weights],
+                "Gaussian rows",
+            )
+            .await?;
+        self.apply_filter(
+            &filters.pipelines.gaussian_columns,
+            params,
+            1,
+            &[&rows, &weights],
+            "Gaussian columns",
         )
         .await
-    }
-    /// # Errors
-    /// Returns an error if input dimensions or parameters are invalid, or GPU processing fails.
-    pub async fn sobel(&self, width: u32, height: u32, input: &[f32]) -> Result<Vec<f32>> {
-        self.run(
-            (width, height),
-            bytemuck::cast_slice(input),
-            &[],
-            FilterOperation::Sobel,
-            0,
-            1.0,
-        )
-        .await
-    }
-    /// Signed Hessian eigenvalues in descending order, using central differences.
-    /// Pass a Gaussian-smoothed plane to obtain smoothed image curvature.
-    /// # Errors
-    /// Returns an error if input dimensions or parameters are invalid, or GPU processing fails.
-    pub async fn hessian_eigenvalues(
-        &self,
-        width: u32,
-        height: u32,
-        input: &[f32],
-    ) -> Result<[Vec<f32>; 2]> {
-        let mut eigenvalues = [Vec::new(), Vec::new()];
-        for (channel, output) in (0..2).zip(&mut eigenvalues) {
-            *output = self
-                .run(
-                    (width, height),
-                    bytemuck::cast_slice(input),
-                    &[],
-                    FilterOperation::HessianEigenvalues,
-                    channel,
-                    1.0,
-                )
-                .await?;
-        }
-        Ok(eigenvalues)
-    }
-    /// Compute a signed difference of Gaussians for any floating-point plane.
-    /// # Errors
-    /// Returns an error if input dimensions or parameters are invalid, or GPU processing fails.
-    pub async fn difference_of_gaussians(
-        &self,
-        width: u32,
-        height: u32,
-        input: &[f32],
-        small_sigma: f32,
-        large_sigma: f32,
-    ) -> Result<Vec<f32>> {
-        ensure!(
-            small_sigma < large_sigma,
-            "DoG requires small sigma < large sigma"
-        );
-        let small = self.gaussian(width, height, input, small_sigma).await?;
-        let large = self.gaussian(width, height, input, large_sigma).await?;
-        self.difference(width, height, &small, &large).await
+        .map(GpuPlane)
     }
 
-    /// Signed difference of two Gaussian response planes.
-    /// # Errors
-    /// Returns an error if input dimensions or parameters are invalid, or GPU processing fails.
-    pub async fn difference(
-        &self,
-        width: u32,
-        height: u32,
-        small: &[f32],
-        large: &[f32],
-    ) -> Result<Vec<f32>> {
-        ensure!(small.len() == large.len(), "DoG plane dimensions differ");
-        self.run(
-            (width, height),
-            bytemuck::cast_slice(small),
-            large,
-            FilterOperation::DifferenceOfGaussians,
-            0,
-            1.0,
+    /// Compute the Sobel gradient magnitude of a plane.
+    pub(crate) async fn compute_sobel(&mut self, plane: &GpuPlane<'_>) -> Result<GpuPlane<'a>> {
+        let pipelines = &self.filters.pipelines;
+        let params = self.create_params();
+        self.apply_filter(&pipelines.sobel, params, 1, &[&plane.0], "Sobel")
+            .await
+            .map(GpuPlane)
+    }
+
+    /// Compute both signed Hessian eigenvalues of a plane, larger first, in one pass.
+    pub(crate) async fn compute_hessian_eigenvalues(
+        &mut self,
+        plane: &GpuPlane<'_>,
+    ) -> Result<GpuPlanes<'a>> {
+        let pipelines = &self.filters.pipelines;
+        let params = self.create_params();
+        self.apply_filter(&pipelines.hessian, params, 2, &[&plane.0], "Hessian")
+            .await
+            .map(GpuPlanes)
+    }
+
+    /// Subtract the large-scale Gaussian response from the small-scale one, keeping the sign.
+    pub(crate) async fn subtract(
+        &mut self,
+        small: &GpuPlane<'_>,
+        large: &GpuPlane<'_>,
+    ) -> Result<GpuPlane<'a>> {
+        let pipelines = &self.filters.pipelines;
+        let params = self.create_params();
+        self.apply_filter(
+            &pipelines.difference,
+            params,
+            1,
+            &[&small.0, &large.0],
+            "Difference of Gaussians",
+        )
+        .await
+        .map(GpuPlane)
+    }
+
+    /// Compute the six membrane projection planes of a plane in one pass.
+    pub(crate) async fn project_membranes(
+        &mut self,
+        plane: &GpuPlane<'_>,
+    ) -> Result<GpuPlanes<'a>> {
+        let filters = self.filters;
+        let kernels = filters
+            .gpu
+            .create_pooled_buffer_init(
+                "Membrane kernels",
+                bytemuck::cast_slice(&filters.membrane_kernels),
+                BufferUsages::STORAGE,
+            )
+            .await?;
+        let params = self.create_params();
+        self.apply_filter(
+            &filters.pipelines.membrane,
+            params,
+            MEMBRANE_PLANES,
+            &[&plane.0, &kernels],
+            "Membrane projections",
+        )
+        .await
+        .map(GpuPlanes)
+    }
+
+    /// Quantize a plane to 8-bit gray pixels as `(v * 255).clamp(0, 255).round()`, keeping the
+    /// alpha of `alpha_source`.
+    pub(crate) async fn pack_gray_pixels(
+        &mut self,
+        plane: &GpuPlane<'_>,
+        alpha_source: &GpuPixels<'_>,
+    ) -> Result<ReadbackBuffer<'a>> {
+        let pipelines = &self.filters.pipelines;
+        let params = self.create_params();
+        self.apply_filter(
+            &pipelines.pack_gray,
+            params,
+            1,
+            &[&alpha_source.0, &plane.0],
+            "Pack gray pixels",
         )
         .await
     }
 }
 
 /// Build rotated line-kernel offsets for the membrane projection filters.
-fn membrane_kernels() -> Vec<f32> {
+fn create_membrane_kernels() -> Vec<f32> {
     let mut kernels = Vec::new();
     for angle in 0..30 {
         let (sin, cos) = (-f64::from(angle) * 6.0).to_radians().sin_cos();

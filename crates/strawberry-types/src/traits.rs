@@ -2,6 +2,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use anyhow::{Result, bail, ensure};
 use async_trait::async_trait;
+use image::RgbaImage;
 use serde_value::Value;
 
 use super::{
@@ -51,6 +52,58 @@ impl<I: Iterator> Iterator for PlaneProgressIter<I> {
         let item = self.items.next()?;
         self.completed = self.completed.saturating_add(1);
         Some(item)
+    }
+}
+
+/// Stores the results of a multi-plane operation into planes in order, reporting each stored
+/// plane as finished.
+pub struct PlaneResults<I> {
+    planes: I,
+    completed: usize,
+    total: usize,
+    report_planes: ReportPlaneProgress,
+}
+
+impl<'a, I: ExactSizeIterator<Item = &'a mut Arc<RgbaImage>>> PlaneResults<I> {
+    /// Prepare to replace `planes` in order, reporting that none is finished yet.
+    pub fn new(planes: I, mut report_planes: ReportPlaneProgress) -> Self {
+        let total = planes.len();
+        report_planes(PlaneProgress {
+            completed: 0,
+            total,
+        });
+        Self {
+            planes,
+            completed: 0,
+            total,
+            report_planes,
+        }
+    }
+
+    /// Replace the next plane with `image` and report it finished; `finish` rejects extra results.
+    pub fn store(&mut self, image: RgbaImage) {
+        self.completed = self.completed.saturating_add(1);
+        if let Some(plane) = self.planes.next() {
+            *plane = Arc::new(image);
+            (self.report_planes)(PlaneProgress {
+                completed: self.completed,
+                total: self.total,
+            });
+        }
+    }
+
+    /// Check that the operation delivered exactly one result per plane.
+    ///
+    /// # Errors
+    /// Returns an error if a plane received no result or results outnumbered planes.
+    pub fn finish(self) -> anyhow::Result<()> {
+        ensure!(
+            self.completed == self.total,
+            "Expected {} plane results but received {}",
+            self.total,
+            self.completed
+        );
+        Ok(())
     }
 }
 

@@ -5,7 +5,7 @@ use image::RgbaImage;
 use wgpu::PipelineCompilationOptions;
 
 use super::{
-    GpuImageProcessor,
+    GpuImageProcessor, pixel_count,
     tiling::{TileConfig, TileGrid, extract_rgba_tile, merge_rgba_tiles},
 };
 
@@ -61,7 +61,7 @@ impl GpuDecomposer {
     /// Returns an error if image sizes overflow, tile data is invalid, or GPU readback fails.
     pub async fn apply_decomposition(&self, image: &RgbaImage) -> Result<Vec<RgbaImage>> {
         let (width, height) = image.dimensions();
-        let tile_config = TileConfig::from_limits(&self.gpu.device.limits());
+        let tile_config = TileConfig::from_limits(&self.gpu.device.limits(), 4);
 
         // Check if we need tile-based processing
         if TileGrid::needs_tiling(width, height, &tile_config) {
@@ -76,7 +76,7 @@ impl GpuDecomposer {
     /// Apply decomposition to a single image (no tiling needed)
     async fn apply_decomposition_single(&self, image: &RgbaImage) -> Result<Vec<RgbaImage>> {
         let (width, height) = image.dimensions();
-        let pixel_count = crate::pixel_count(width, height)?;
+        let pixel_count = pixel_count(width, height)?;
 
         // Create input buffer
         let input_buffer = self.gpu.create_input_buffer(image).await?;
@@ -85,11 +85,6 @@ impl GpuDecomposer {
         let red_output_buffer = self.gpu.create_output_buffer(pixel_count).await?;
         let green_output_buffer = self.gpu.create_output_buffer(pixel_count).await?;
         let blue_output_buffer = self.gpu.create_output_buffer(pixel_count).await?;
-
-        // Create staging buffers for all three channels
-        let red_staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
-        let green_staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
-        let blue_staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
 
         // Uniform buffer for dimensions
         let uniforms = DecomposerUniforms {
@@ -136,44 +131,18 @@ impl GpuDecomposer {
             )
             .await?;
 
-        // Submit commands
-        self.gpu.submit(encoder).await?;
-
-        // Read results for all three channels
-        let red_image = self
+        let readback = self
             .gpu
-            .read_buffer_to_image(
-                &red_output_buffer,
-                &red_staging_buffer,
-                width,
-                height,
-                pixel_count,
+            .submit_for_readback(
+                encoder,
+                &[
+                    &red_output_buffer,
+                    &green_output_buffer,
+                    &blue_output_buffer,
+                ],
             )
             .await?;
-
-        let green_image = self
-            .gpu
-            .read_buffer_to_image(
-                &green_output_buffer,
-                &green_staging_buffer,
-                width,
-                height,
-                pixel_count,
-            )
-            .await?;
-
-        let blue_image = self
-            .gpu
-            .read_buffer_to_image(
-                &blue_output_buffer,
-                &blue_staging_buffer,
-                width,
-                height,
-                pixel_count,
-            )
-            .await?;
-
-        let result_images = vec![red_image, green_image, blue_image];
+        let result_images = self.gpu.read_back_images(readback, width, height).await?;
 
         println!("Applied GPU decomposition to {width}x{height} image in single dispatch");
 

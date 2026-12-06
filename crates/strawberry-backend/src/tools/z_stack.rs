@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use strawberry_processing::{GpuImageProcessor, z_stack::ZStackProcessor};
 use strawberry_types::{
     AnnotationGrid, AnnotationRecords, BackendToolType, Dimension, ImageCollection, InputGeometry,
-    PipelineData, PipelineObjectMessage, PlaneProgressExt, Position, ReportPlaneProgress,
-    StageOutput, ToolBackend, ToolId, ToolInput, ToolState, ZStackMessage, ZStackState,
+    PipelineData, PipelineObjectMessage, PlaneProgress, Position, ReportPlaneProgress, StageOutput,
+    ToolBackend, ToolId, ToolInput, ToolState, ZStackMessage, ZStackState,
 };
 
 use super::{
@@ -56,18 +56,29 @@ impl ToolBackend for ZStack {
     async fn process(
         &mut self,
         mut images: ImageCollection,
-        report_planes: ReportPlaneProgress,
+        mut report_planes: ReportPlaneProgress,
     ) -> Result<StageOutput> {
         if images.get_shape().z <= 1 {
             return Ok(StageOutput::new(images));
         }
 
-        let mut lanes = images.get_lanes(Dimension::Z);
-        for lane in lanes.iter_mut().report_progress(report_planes) {
-            let projection = self.processor.project(lane, self.state.method).await?;
-            *lane = vec![Arc::new(projection)];
-        }
-        images.replace_lanes(Dimension::Z, lanes)?;
+        let lanes = images.get_lanes(Dimension::Z);
+        let total = lanes.len();
+        let mut projected = Vec::with_capacity(total);
+        report_planes(PlaneProgress {
+            completed: 0,
+            total,
+        });
+        self.processor
+            .project_lanes(&lanes, self.state.method, |projection| {
+                projected.push(vec![Arc::new(projection)]);
+                report_planes(PlaneProgress {
+                    completed: projected.len(),
+                    total,
+                });
+            })
+            .await?;
+        images.replace_lanes(Dimension::Z, projected)?;
         Ok(StageOutput::new(images))
     }
 

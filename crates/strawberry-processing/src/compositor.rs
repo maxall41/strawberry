@@ -1,5 +1,6 @@
 use std::{
     borrow::{Borrow, Cow},
+    ops::Deref,
     sync::Arc,
 };
 
@@ -119,7 +120,6 @@ impl GpuCompositor {
 
         // Create buffers using helper methods
         let output_buffer = self.gpu.create_output_buffer(pixel_count).await?;
-        let staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
 
         // Uniform buffer for dimensions and layer count
         let uniforms = CompositeUniforms {
@@ -131,9 +131,9 @@ impl GpuCompositor {
 
         let uniform_buffer = self.gpu.create_uniform_buffer(&uniforms).await?;
 
-        let mut buffers = vec![&uniform_buffer, &output_buffer];
+        let mut buffers: Vec<&wgpu::Buffer> = vec![&uniform_buffer, &output_buffer];
         // Repeat input bindings to fill unused slots. The shader stops at layer_count.
-        buffers.extend(image_buffers.iter().cycle().take(7));
+        buffers.extend(image_buffers.iter().map(Deref::deref).cycle().take(7));
         let bind_group = self
             .gpu
             .create_buffer_bind_group(&self.compute_pipeline, &buffers, "Composite Bind Group")
@@ -158,12 +158,11 @@ impl GpuCompositor {
             )
             .await?;
 
-        // Submit commands and read results
-        self.gpu.submit(encoder).await?;
-        let result_image = self
+        let readback = self
             .gpu
-            .read_buffer_to_image(&output_buffer, &staging_buffer, width, height, pixel_count)
+            .submit_for_readback(encoder, &[&output_buffer])
             .await?;
+        let result_image = self.gpu.read_back_image(readback, width, height).await?;
         println!("Returning composited image");
         Ok(result_image)
     }

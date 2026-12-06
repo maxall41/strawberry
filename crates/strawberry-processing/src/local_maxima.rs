@@ -2,12 +2,11 @@ use std::{borrow::Cow, sync::Arc};
 
 use anyhow::Result;
 use image::RgbaImage;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use wgpu::PipelineCompilationOptions;
 
 use super::{
-    GpuImageProcessor,
-    tiling::{TileConfig, TileGrid, extract_rgba_tile, merge_rgba_tiles},
+    EncodedImage, GpuImageProcessor, ImageOperation, TrackedEncoder, buffer_size, pixel_count,
 };
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -17,6 +16,40 @@ pub enum ThresholdType {
     None,
 }
 
+impl ThresholdType {
+    /// Return the luminance a pixel must reach in `image` to be marked as a peak.
+    fn get_luminance_threshold(&self, image: &RgbaImage) -> f32 {
+        match *self {
+            // A NaN threshold falls back to zero instead of disqualifying every pixel.
+            Self::Absolute(value) => value.max(0.0),
+            Self::Relative(value) => get_max_luminance(image) * value,
+            Self::None => 0.0,
+        }
+    }
+}
+
+/// Return the brightest BT.601 luminance among the image's BGRA pixels.
+fn get_max_luminance(image: &RgbaImage) -> f32 {
+    // Maximum is order-independent, so the parallel reduction matches a serial scan exactly.
+    image
+        .as_raw()
+        .par_chunks(64 * 1024)
+        .map(|chunk| {
+            chunk
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&[blue, green, red, _alpha]| {
+                    let r = f32::from(red) / 255.0;
+                    let g = f32::from(green) / 255.0;
+                    let b = f32::from(blue) / 255.0;
+                    0.114f32.mul_add(b, 0.587f32.mul_add(g, 0.299 * r))
+                })
+                .fold(0.0f32, f32::max)
+        })
+        .reduce(|| 0.0, f32::max)
+}
+
 #[repr(C)]
 #[derive(Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 struct LocalMaximaUniforms {
@@ -24,14 +57,14 @@ struct LocalMaximaUniforms {
     height: u32,
     min_distance: u32,
     exclude_border: u32,
-    threshold_abs: f32,
-    threshold_rel: f32,
-    max_intensity: f32,
-    _padding: f32,
+    threshold: f32,
+    _padding: [f32; 3],
 }
 
 pub struct GpuLocalMaxima {
-    compute_pipeline: wgpu::ComputePipeline,
+    luminance_pipeline: wgpu::ComputePipeline,
+    row_max_pipeline: wgpu::ComputePipeline,
+    peak_pipeline: wgpu::ComputePipeline,
     gpu: Arc<GpuImageProcessor>,
 }
 
@@ -39,7 +72,6 @@ impl GpuLocalMaxima {
     /// # Errors
     /// Returns an error if GPU resources cannot be initialized.
     pub async fn new(gpu: Arc<GpuImageProcessor>) -> Result<Self> {
-        // Compute shader for local maxima detection
         let shader = gpu
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("Local Maxima Shader"),
@@ -49,23 +81,41 @@ impl GpuLocalMaxima {
             })
             .await?;
 
-        let compute_pipeline = gpu
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Local Maxima Pipeline"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
-            })
+        // All passes share one layout, so a single bind group serves every pass.
+        let writable = wgpu::BufferBindingType::Storage { read_only: false };
+        let pipeline_layout = gpu
+            .create_buffer_pipeline_layout(
+                "Local Maxima Layout",
+                &[
+                    wgpu::BufferBindingType::Uniform,
+                    writable,
+                    wgpu::BufferBindingType::Storage { read_only: true },
+                    writable,
+                    writable,
+                ],
+            )
             .await?;
 
+        let create_pipeline = async |entry_point: &str, label: &str| {
+            gpu.create_entry_point_pipeline(&shader, Some(&pipeline_layout), entry_point, label)
+                .await
+        };
+
         Ok(Self {
-            compute_pipeline,
+            luminance_pipeline: create_pipeline(
+                "compute_luminance",
+                "Local Maxima Luminance Pipeline",
+            )
+            .await?,
+            row_max_pipeline: create_pipeline("compute_row_max", "Local Maxima Row Max Pipeline")
+                .await?,
+            peak_pipeline: create_pipeline("main", "Local Maxima Pipeline").await?,
             gpu,
         })
     }
 
+    /// Mark the pixels that are the brightest within `min_distance` and reach `threshold`.
+    ///
     /// # Errors
     /// Returns an error if image sizes overflow, tile data is invalid, or GPU readback fails.
     pub async fn apply_local_maxima(
@@ -75,166 +125,117 @@ impl GpuLocalMaxima {
         threshold: ThresholdType,
         exclude_border: bool,
     ) -> Result<RgbaImage> {
-        let (width, height) = image.dimensions();
-        let tile_config = TileConfig::from_limits(&self.gpu.device.limits());
+        // Resolved once for the whole image, so every tile applies the same cutoff.
+        let search = PeakSearch {
+            min_distance,
+            luminance_threshold: threshold.get_luminance_threshold(image),
+            exclude_border,
+        };
+        self.process_image(&search, image).await
+    }
+}
 
-        // Check if we need tile-based processing
-        if TileGrid::needs_tiling(width, height, &tile_config) {
-            println!("Image {width}x{height} requires tile-based processing for GPU limits");
-            self.apply_local_maxima_tiled(
-                image,
-                min_distance,
-                threshold,
-                exclude_border,
-                &tile_config,
-            )
-            .await
-        } else {
-            // Process as single tile for smaller images
-            self.apply_local_maxima_single(image, min_distance, threshold, exclude_border)
-                .await
-        }
+/// The settings of one peak search, with its luminance cutoff resolved for the whole image.
+pub struct PeakSearch {
+    min_distance: u32,
+    luminance_threshold: f32,
+    exclude_border: bool,
+}
+
+impl ImageOperation for GpuLocalMaxima {
+    type Params = PeakSearch;
+    const BYTES_PER_PIXEL: u64 = 4;
+
+    /// Return the processor that compiled the peak-search pipelines.
+    fn get_gpu(&self) -> &GpuImageProcessor {
+        &self.gpu
     }
 
-    /// Apply local maxima detection to a single image (no tiling needed)
-    async fn apply_local_maxima_single(
-        &self,
-        image: &RgbaImage,
-        min_distance: u32,
-        threshold: ThresholdType,
-        exclude_border: bool,
-    ) -> Result<RgbaImage> {
-        let (width, height) = image.dimensions();
-        let pixel_count = crate::pixel_count(width, height)?;
-
-        // Calculate max intensity for threshold_rel
-        let max_intensity = image
-            .pixels()
-            .map(|p| {
-                let r = f32::from(p[2]) / 255.0;
-                let g = f32::from(p[1]) / 255.0;
-                let b = f32::from(p[0]) / 255.0;
-                0.114f32.mul_add(b, 0.587f32.mul_add(g, 0.299 * r))
-            })
-            .fold(0.0f32, f32::max);
-
-        // Determine effective threshold based on threshold type
-        let (effective_threshold, threshold_rel_value) = match threshold {
-            ThresholdType::Absolute(value) => (value, 0.0),
-            ThresholdType::Relative(value) => (max_intensity * value, value),
-            ThresholdType::None => (0.0, 0.0),
+    /// Return how far the peak test reads: `min_distance`, or twice that with border exclusion.
+    fn get_reach(&self, search: &PeakSearch) -> Result<usize> {
+        let min_distance = usize::try_from(search.min_distance)?;
+        // A tied neighbour within `min_distance` counts only outside the excluded border, which a
+        // tile measures from its own edges, so a tile edge then affects pixels twice as far away.
+        let reach = if search.exclude_border {
+            min_distance.saturating_mul(2)
+        } else {
+            min_distance
         };
+        Ok(reach)
+    }
 
-        // Create buffers using helper methods
+    /// Record the luminance, row-maximum, and peak passes for one image.
+    async fn encode_image<'a>(
+        &'a self,
+        search: &PeakSearch,
+        encoder: &mut TrackedEncoder<'a>,
+        image: &RgbaImage,
+    ) -> Result<EncodedImage<'a>> {
+        let (width, height) = image.dimensions();
+        let pixel_count = pixel_count(width, height)?;
+
         let input_buffer = self.gpu.create_input_buffer(image).await?;
         let output_buffer = self.gpu.create_output_buffer(pixel_count).await?;
-        let staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
+        let plane_size = buffer_size(pixel_count, 4)?;
+        let luminance_buffer = self
+            .gpu
+            .create_scratch_buffer("Local Maxima Luminance Buffer", plane_size)
+            .await?;
+        let row_max_buffer = self
+            .gpu
+            .create_scratch_buffer("Local Maxima Row Max Buffer", plane_size)
+            .await?;
 
-        // Uniform buffer for dimensions and local maxima parameters
         let uniforms = LocalMaximaUniforms {
             width,
             height,
-            min_distance,
-            exclude_border: u32::from(exclude_border),
-            threshold_abs: effective_threshold,
-            threshold_rel: threshold_rel_value,
-            max_intensity,
-            _padding: 0.0,
+            min_distance: search.min_distance,
+            exclude_border: u32::from(search.exclude_border),
+            threshold: search.luminance_threshold,
+            _padding: [0.0; 3],
         };
-
         let uniform_buffer = self.gpu.create_uniform_buffer(&uniforms).await?;
 
-        // Create bind group
         let bind_group = self
             .gpu
             .create_buffer_bind_group(
-                &self.compute_pipeline,
-                &[&uniform_buffer, &output_buffer, &input_buffer],
+                &self.peak_pipeline,
+                &[
+                    &uniform_buffer,
+                    &output_buffer,
+                    &input_buffer,
+                    &luminance_buffer,
+                    &row_max_buffer,
+                ],
                 "Local Maxima Bind Group",
             )
             .await?;
-
-        // Dispatch compute shader
-        let mut encoder = self
-            .gpu
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Local Maxima Encoder"),
-            })
-            .await?;
-
-        self.gpu
-            .dispatch_compute_with_encoder(
-                &mut encoder,
-                &self.compute_pipeline,
-                &bind_group,
-                width,
-                height,
-                "Local Maxima Pass",
-            )
-            .await?;
-
-        // Submit commands and read results
-        self.gpu.submit(encoder).await?;
-        let result_image = self
-            .gpu
-            .read_buffer_to_image(&output_buffer, &staging_buffer, width, height, pixel_count)
-            .await?;
-
-        println!(
-            "Applied local maxima detection with min_distance: {min_distance}, threshold: {threshold:?}, exclude_border: {exclude_border}"
-        );
-        Ok(result_image)
-    }
-
-    /// Apply local maxima detection using tile-based approach for large images
-    async fn apply_local_maxima_tiled(
-        &self,
-        image: &RgbaImage,
-        min_distance: u32,
-        threshold: ThresholdType,
-        exclude_border: bool,
-        tile_config: &TileConfig,
-    ) -> Result<RgbaImage> {
-        let (full_width, full_height) = image.dimensions();
-        let tile_grid = TileGrid::new(full_width, full_height, tile_config);
-
-        println!(
-            "Processing {} tiles for {}x{} image with local maxima detection",
-            tile_grid.tiles.len(),
-            full_width,
-            full_height
-        );
-
-        let mut processed_tiles = Vec::new();
-
-        for (i, tile_info) in tile_grid.tiles.iter().enumerate() {
-            println!(
-                "Processing tile {}/{}: {}x{} at ({}, {})",
-                i.saturating_add(1),
-                tile_grid.tiles.len(),
-                tile_info.width,
-                tile_info.height,
-                tile_info.x,
-                tile_info.y
-            );
-
-            // Extract tile from the full image
-            let tile_image = extract_rgba_tile(image, tile_info)?;
-
-            // Process the tile
-            let processed_tile = self
-                .apply_local_maxima_single(
-                    &tile_image,
-                    min_distance,
-                    threshold.clone(),
-                    exclude_border,
+        for (pipeline, pass_label) in [
+            (&self.luminance_pipeline, "Local Maxima Luminance Pass"),
+            (&self.row_max_pipeline, "Local Maxima Row Max Pass"),
+            (&self.peak_pipeline, "Local Maxima Pass"),
+        ] {
+            self.gpu
+                .dispatch_compute_with_encoder(
+                    encoder,
+                    pipeline,
+                    &bind_group,
+                    width,
+                    height,
+                    pass_label,
                 )
                 .await?;
-
-            processed_tiles.push((tile_info.clone(), processed_tile));
         }
-
-        // Merge tiles back into full image
-        merge_rgba_tiles(&processed_tiles, full_width, full_height)
+        Ok(EncodedImage::new(
+            output_buffer,
+            width,
+            height,
+            vec![
+                input_buffer,
+                luminance_buffer,
+                row_max_buffer,
+                uniform_buffer,
+            ],
+        ))
     }
 }

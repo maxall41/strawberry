@@ -1,7 +1,6 @@
 struct ProjectionUniforms {
     width: u32,
     height: u32,
-    method: u32,
     slice_index: u32,
     slice_count: u32,
 }
@@ -9,10 +8,9 @@ struct ProjectionUniforms {
 @group(0) @binding(0) var<uniform> uniforms: ProjectionUniforms;
 @group(0) @binding(1) var<storage, read> input: array<u32>;
 @group(0) @binding(2) var<storage, read_write> output: array<u32>;
-@group(0) @binding(3) var<storage, read_write> accumulator: array<u32>;
-
-const SOBEL: u32 = 0u;
-const AVERAGE: u32 = 1u;
+// Only the Sobel and average entry points bind an accumulator, never both.
+@group(0) @binding(3) var<storage, read_write> best_scores: array<f32>;
+@group(0) @binding(3) var<storage, read_write> channel_sums: array<vec4<u32>>;
 
 // Read or write a packed BGRA pixel without changing the byte order.
 fn unpack_pixel(pixel: u32) -> vec4<u32> {
@@ -32,37 +30,52 @@ fn sample_luminance(x: i32, y: i32) -> f32 {
     return f32(114u * pixel.x + 587u * pixel.y + 299u * pixel.z);
 }
 
+// Keep the pixel from whichever slice has the strongest Sobel gradient magnitude.
 @compute @workgroup_size(8, 8)
-fn main(@builtin(global_invocation_id) id: vec3<u32>) {
+fn project_sobel(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= uniforms.width || id.y >= uniforms.height {
+        return;
+    }
+
+    let index = id.y * uniforms.width + id.x;
+    let score = sobel_magnitude(i32(id.x), i32(id.y));
+    if uniforms.slice_index == 0u || score > best_scores[index] {
+        best_scores[index] = score;
+        output[index] = input[index];
+    }
+}
+
+// Sum BGRA channels across slices in u32 and write the rounded mean on the final slice.
+@compute @workgroup_size(8, 8)
+fn project_average(@builtin(global_invocation_id) id: vec3<u32>) {
+    if id.x >= uniforms.width || id.y >= uniforms.height {
+        return;
+    }
+
+    let index = id.y * uniforms.width + id.x;
+    var sum = unpack_pixel(input[index]);
+    if uniforms.slice_index > 0u {
+        sum += channel_sums[index];
+    }
+    if uniforms.slice_index + 1u == uniforms.slice_count {
+        let count = uniforms.slice_count;
+        output[index] = pack_pixel((sum + vec4<u32>(count / 2u)) / vec4<u32>(count));
+    } else {
+        channel_sums[index] = sum;
+    }
+}
+
+// Keep the per-channel maximum intensity across slices without an accumulator buffer.
+@compute @workgroup_size(8, 8)
+fn project_max(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= uniforms.width || id.y >= uniforms.height {
         return;
     }
 
     let index = id.y * uniforms.width + id.x;
     let pixel = input[index];
-    if uniforms.method == SOBEL {
-        let score = sobel_magnitude(i32(id.x), i32(id.y));
-        if uniforms.slice_index == 0u || score > bitcast<f32>(accumulator[index]) {
-            accumulator[index] = bitcast<u32>(score);
-            output[index] = pixel;
-        }
-    } else if uniforms.method == AVERAGE {
-        let base = index * 4u;
-        let unpacked = unpack_pixel(pixel);
-        let sum = vec4<u32>(
-            accumulator[base] + unpacked.x,
-            accumulator[base + 1u] + unpacked.y,
-            accumulator[base + 2u] + unpacked.z,
-            accumulator[base + 3u] + unpacked.w,
-        );
-        accumulator[base] = sum.x;
-        accumulator[base + 1u] = sum.y;
-        accumulator[base + 2u] = sum.z;
-        accumulator[base + 3u] = sum.w;
-        if uniforms.slice_index + 1u == uniforms.slice_count {
-            let count = uniforms.slice_count;
-            output[index] = pack_pixel((sum + vec4<u32>(count / 2u)) / vec4<u32>(count));
-        }
+    if uniforms.slice_index == 0u {
+        output[index] = pixel;
     } else {
         output[index] = pack_pixel(max(unpack_pixel(output[index]), unpack_pixel(pixel)));
     }

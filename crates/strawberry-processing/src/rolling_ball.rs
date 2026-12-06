@@ -1,15 +1,15 @@
 use std::{borrow::Cow, sync::Arc};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use image::RgbaImage;
-use wgpu::PipelineCompilationOptions;
 
 use super::{
-    GpuImageProcessor,
-    tiling::{TileConfig, TileGrid, extract_rgba_tile, merge_rgba_tiles},
+    EncodedImage, GpuImageProcessor, ImageOperation, PooledBuffer, TrackedEncoder, buffer_size,
+    pixel_count,
 };
 
 pub struct GpuRollingBall {
+    ball_heights_pipeline: wgpu::ComputePipeline,
     erosion_pipeline: wgpu::ComputePipeline,
     reconstruction_pipeline: wgpu::ComputePipeline,
     gpu: Arc<GpuImageProcessor>,
@@ -22,6 +22,29 @@ struct RollingBallUniforms {
     height: u32,
     ball_radius: u32,
     _padding: u32,
+}
+
+/// Per-radius lookup tables that let the shader skip offsets outside the ball.
+struct BallBuffers<'a> {
+    /// Ball heights for offsets `(dx, dy)` in `0..side`, filled on the GPU.
+    heights: PooledBuffer<'a>,
+    /// For each vertical offset, the widest horizontal offset inside the ball.
+    row_half_widths: PooledBuffer<'a>,
+    /// `ball_radius + 1`, the side length of the height table.
+    side: u32,
+}
+
+/// List, for each vertical offset `dy` in `0..=ball_radius`, the largest `dx` with
+/// `dx² + dy² ≤ ball_radius²`.
+fn compute_row_half_widths(ball_radius: u32) -> Result<Vec<i32>> {
+    let square = |value: u32| u64::from(value).pow(2);
+    (0..=ball_radius)
+        .map(|dy| {
+            Ok(i32::try_from(
+                square(ball_radius).saturating_sub(square(dy)).isqrt(),
+            )?)
+        })
+        .collect()
 }
 
 impl GpuRollingBall {
@@ -37,31 +60,31 @@ impl GpuRollingBall {
             })
             .await?;
 
-        let erosion_pipeline = gpu
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Rolling Ball Erosion Pipeline"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("erosion_pass"),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
-            })
-            .await?;
-
-        let reconstruction_pipeline = gpu
-            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some("Rolling Ball Reconstruction Pipeline"),
-                layout: None,
-                module: &shader,
-                entry_point: Some("main"),
-                compilation_options: PipelineCompilationOptions::default(),
-                cache: None,
-            })
-            .await?;
-
         Ok(Self {
-            erosion_pipeline,
-            reconstruction_pipeline,
+            ball_heights_pipeline: gpu
+                .create_entry_point_pipeline(
+                    &shader,
+                    None,
+                    "ball_heights_pass",
+                    "Rolling Ball Heights Pipeline",
+                )
+                .await?,
+            erosion_pipeline: gpu
+                .create_entry_point_pipeline(
+                    &shader,
+                    None,
+                    "erosion_pass",
+                    "Rolling Ball Erosion Pipeline",
+                )
+                .await?,
+            reconstruction_pipeline: gpu
+                .create_entry_point_pipeline(
+                    &shader,
+                    None,
+                    "main",
+                    "Rolling Ball Reconstruction Pipeline",
+                )
+                .await?,
             gpu,
         })
     }
@@ -87,39 +110,75 @@ impl GpuRollingBall {
         image: &RgbaImage,
         ball_radius: u32,
     ) -> Result<RgbaImage> {
-        let (width, height) = image.dimensions();
-        let tile_config = TileConfig::from_limits(&self.gpu.device.limits());
-
-        if TileGrid::needs_tiling(width, height, &tile_config) {
-            println!("Image {width}x{height} requires tile-based processing for GPU limits");
-            self.apply_rolling_ball_tiled(image, ball_radius, &tile_config)
-                .await
-        } else {
-            self.apply_rolling_ball_single(image, ball_radius).await
-        }
+        self.process_image(&ball_radius, image).await
     }
 
-    /// Estimate and subtract rolling-ball background for a single image.
-    async fn apply_rolling_ball_single(
-        &self,
-        image: &RgbaImage,
-        ball_radius: u32,
-    ) -> Result<RgbaImage> {
-        let (width, height) = image.dimensions();
-        let pixel_count = crate::pixel_count(width, height)?;
-
-        let input_buffer = self.gpu.create_input_buffer(image).await?;
-        let output_buffer = self.gpu.create_output_buffer(pixel_count).await?;
-        let staging_buffer = self.gpu.create_staging_buffer(pixel_count).await?;
-        let eroded_buffer = self
+    /// Allocate the ball-height table and upload the per-row half widths of a ball.
+    async fn create_ball_buffers(&self, ball_radius: u32) -> Result<BallBuffers<'_>> {
+        let side = ball_radius
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Ball radius overflow"))?;
+        let heights = self
             .gpu
-            .create_buffer(&wgpu::BufferDescriptor {
-                label: Some("Rolling Ball Eroded Luminance Buffer"),
-                size: crate::buffer_size(pixel_count, 4)?,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
+            .create_scratch_buffer(
+                "Rolling Ball Heights Buffer",
+                buffer_size(pixel_count(side, side)?, 4)?,
+            )
             .await?;
+        let row_half_widths = self
+            .gpu
+            .create_pooled_buffer_init(
+                "Rolling Ball Row Half Widths Buffer",
+                bytemuck::cast_slice(&compute_row_half_widths(ball_radius)?),
+                wgpu::BufferUsages::STORAGE,
+            )
+            .await?;
+        Ok(BallBuffers {
+            heights,
+            row_half_widths,
+            side,
+        })
+    }
+}
+
+/// Subtract the background left under a ball of radius `Params` rolled beneath the luminance.
+impl ImageOperation for GpuRollingBall {
+    type Params = u32;
+    const BYTES_PER_PIXEL: u64 = 4;
+
+    /// Return the processor that compiled the rolling-ball pipelines.
+    fn get_gpu(&self) -> &GpuImageProcessor {
+        &self.gpu
+    }
+
+    /// Return twice the ball radius: reconstruction samples eroded pixels one radius away, and
+    /// each of those depends on another radius of the image.
+    fn get_reach(&self, &ball_radius: &u32) -> Result<usize> {
+        usize::try_from(ball_radius)?
+            .checked_mul(2)
+            .ok_or_else(|| anyhow!("Rolling ball reach overflow"))
+    }
+
+    /// Record the ball-height, erosion, and reconstruction passes for one image.
+    async fn encode_image<'a>(
+        &'a self,
+        &ball_radius: &u32,
+        encoder: &mut TrackedEncoder<'a>,
+        image: &RgbaImage,
+    ) -> Result<EncodedImage<'a>> {
+        let gpu = &self.gpu;
+        let (width, height) = image.dimensions();
+        let pixel_count = pixel_count(width, height)?;
+
+        let input_buffer = gpu.create_input_buffer(image).await?;
+        let output_buffer = gpu.create_output_buffer(pixel_count).await?;
+        let eroded_buffer = gpu
+            .create_scratch_buffer(
+                "Rolling Ball Eroded Luminance Buffer",
+                buffer_size(pixel_count, 4)?,
+            )
+            .await?;
+        let ball = self.create_ball_buffers(ball_radius).await?;
 
         let uniforms = RollingBallUniforms {
             width,
@@ -127,130 +186,87 @@ impl GpuRollingBall {
             ball_radius,
             _padding: 0,
         };
+        let uniform_buffer = gpu.create_uniform_buffer(&uniforms).await?;
 
-        let uniform_buffer = self.gpu.create_uniform_buffer(&uniforms).await?;
-
-        let erosion_layout = self
-            .gpu
-            .get_bind_group_layout(&self.erosion_pipeline, 0)
+        let ball_heights_bind_group = gpu
+            .create_indexed_buffer_bind_group(
+                &self.ball_heights_pipeline,
+                &[(0, &uniform_buffer), (4, &ball.heights)],
+                "Rolling Ball Heights Bind Group",
+            )
             .await?;
-        let erosion_entries = [
-            (0, &uniform_buffer),
-            (2, &input_buffer),
-            (3, &eroded_buffer),
-        ]
-        .map(|(binding, buffer)| wgpu::BindGroupEntry {
-            binding,
-            resource: buffer.as_entire_binding(),
-        });
-        let erosion_bind_group = self
-            .gpu
-            .create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Rolling Ball Erosion Bind Group"),
-                layout: &erosion_layout,
-                entries: &erosion_entries,
-            })
+        let erosion_bind_group = gpu
+            .create_indexed_buffer_bind_group(
+                &self.erosion_pipeline,
+                &[
+                    (0, &uniform_buffer),
+                    (2, &input_buffer),
+                    (3, &eroded_buffer),
+                    (4, &ball.heights),
+                    (5, &ball.row_half_widths),
+                ],
+                "Rolling Ball Erosion Bind Group",
+            )
             .await?;
-
-        let reconstruction_bind_group = self
-            .gpu
-            .create_buffer_bind_group(
+        let reconstruction_bind_group = gpu
+            .create_indexed_buffer_bind_group(
                 &self.reconstruction_pipeline,
                 &[
-                    &uniform_buffer,
-                    &output_buffer,
-                    &input_buffer,
-                    &eroded_buffer,
+                    (0, &uniform_buffer),
+                    (1, &output_buffer),
+                    (2, &input_buffer),
+                    (3, &eroded_buffer),
+                    (4, &ball.heights),
+                    (5, &ball.row_half_widths),
                 ],
                 "Rolling Ball Reconstruction Bind Group",
             )
             .await?;
 
-        let mut encoder = self
-            .gpu
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("Rolling Ball Encoder"),
-            })
-            .await?;
+        gpu.dispatch_compute_with_encoder(
+            encoder,
+            &self.ball_heights_pipeline,
+            &ball_heights_bind_group,
+            ball.side,
+            ball.side,
+            "Rolling Ball Heights Pass",
+        )
+        .await?;
+        gpu.dispatch_compute_with_encoder(
+            encoder,
+            &self.erosion_pipeline,
+            &erosion_bind_group,
+            width,
+            height,
+            "Rolling Ball Erosion Pass",
+        )
+        .await?;
+        gpu.dispatch_compute_with_encoder(
+            encoder,
+            &self.reconstruction_pipeline,
+            &reconstruction_bind_group,
+            width,
+            height,
+            "Rolling Ball Reconstruction Pass",
+        )
+        .await?;
 
-        self.gpu
-            .dispatch_compute_with_encoder(
-                &mut encoder,
-                &self.erosion_pipeline,
-                &erosion_bind_group,
-                width,
-                height,
-                "Rolling Ball Erosion Pass",
-            )
-            .await?;
-        self.gpu
-            .dispatch_compute_with_encoder(
-                &mut encoder,
-                &self.reconstruction_pipeline,
-                &reconstruction_bind_group,
-                width,
-                height,
-                "Rolling Ball Reconstruction Pass",
-            )
-            .await?;
-
-        self.gpu.submit(encoder).await?;
-        let result_image = self
-            .gpu
-            .read_buffer_to_image(&output_buffer, &staging_buffer, width, height, pixel_count)
-            .await?;
-
-        println!("Applied rolling ball background subtraction with ball radius: {ball_radius}");
-        Ok(result_image)
-    }
-
-    /// Subtract rolling-ball background from overlapping tiles and merge their cores.
-    async fn apply_rolling_ball_tiled(
-        &self,
-        image: &RgbaImage,
-        ball_radius: u32,
-        tile_config: &TileConfig,
-    ) -> Result<RgbaImage> {
-        let (full_width, full_height) = image.dimensions();
-        let mut tile_config = *tile_config;
-        // Reconstruction samples eroded pixels one radius away, and each of
-        // those pixels depends on another radius of the original image.
-        tile_config.overlap = tile_config.overlap.max(
-            usize::try_from(ball_radius)?
-                .checked_mul(2)
-                .ok_or_else(|| anyhow::anyhow!("Tile overlap overflow"))?,
-        );
-        let tile_grid = TileGrid::new(full_width, full_height, &tile_config);
-
-        println!(
-            "Processing {} tiles for {}x{} image with rolling ball (radius: {})",
-            tile_grid.tiles.len(),
-            full_width,
-            full_height,
-            ball_radius
-        );
-
-        let mut processed_tiles = Vec::new();
-
-        for (i, tile_info) in tile_grid.tiles.iter().enumerate() {
-            println!(
-                "Processing tile {}/{}: {}x{} at ({}, {})",
-                i.saturating_add(1),
-                tile_grid.tiles.len(),
-                tile_info.width,
-                tile_info.height,
-                tile_info.x,
-                tile_info.y
-            );
-
-            let tile_image = extract_rgba_tile(image, tile_info)?;
-            let processed_tile = self
-                .apply_rolling_ball_single(&tile_image, ball_radius)
-                .await?;
-
-            processed_tiles.push((tile_info.clone(), processed_tile));
-        }
-
-        merge_rgba_tiles(&processed_tiles, full_width, full_height)
+        let BallBuffers {
+            heights,
+            row_half_widths,
+            ..
+        } = ball;
+        Ok(EncodedImage::new(
+            output_buffer,
+            width,
+            height,
+            vec![
+                input_buffer,
+                eroded_buffer,
+                heights,
+                row_half_widths,
+                uniform_buffer,
+            ],
+        ))
     }
 }

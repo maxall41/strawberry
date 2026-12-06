@@ -10,7 +10,7 @@ use strawberry_processing::{GpuImageProcessor, contrast::GpuContrast};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, ContrastMessage, ContrastState, ImageCollection, PipelineObjectMessage,
-    PlaneProgressExt, ReportPlaneProgress, StageOutput, ToolBackend, ToolInput, ToolState,
+    PlaneResults, ReportPlaneProgress, StageOutput, ToolBackend, ToolInput, ToolState,
 };
 
 pub struct Contrast {
@@ -40,13 +40,14 @@ impl ToolBackend for Contrast {
         mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
     ) -> anyhow::Result<StageOutput> {
-        for image in images.planes_mut().report_progress(report_planes) {
-            *image = Arc::new(
-                self.processor
-                    .apply_contrast(image, self.state.min, self.state.max)
-                    .await?,
-            );
-        }
+        let inputs: Vec<_> = images.planes().cloned().collect();
+        let mut results = PlaneResults::new(images.planes_mut(), report_planes);
+        self.processor
+            .apply_contrast_to_planes(&inputs, self.state.min, self.state.max, |image| {
+                results.store(image);
+            })
+            .await?;
+        results.finish()?;
         Ok(StageOutput::new(images))
     }
 
