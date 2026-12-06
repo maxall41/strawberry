@@ -205,13 +205,13 @@ impl FrontendMessageHandler for ContrastView {
     fn on_state_changed(&mut self, new_state: &ContrastState, cx: &mut Context<Self>) {
         if let Some(ref ctrl) = self.min_control {
             ctrl.update(cx, |c, cx| {
-                c.value = new_state.min;
+                c.set_value(new_state.min);
                 cx.notify();
             });
         }
         if let Some(ref ctrl) = self.max_control {
             ctrl.update(cx, |c, cx| {
-                c.value = new_state.max;
+                c.set_value(new_state.max);
                 cx.notify();
             });
         }

@@ -226,6 +226,29 @@ pub trait ToolBackend: Send + Sync {
     /// when a new collection is loaded.
     fn replace_input(&mut self, _shape: Shape) {}
 
+    /// Describe user state that will be discarded if this tool's upstream image input changes,
+    /// or `None` when recomputing on a new input discards nothing.
+    fn get_input_change_impact(&self) -> Option<String> {
+        None
+    }
+
+    /// Discard state tied to the previous upstream input after an input change is confirmed.
+    fn reset_for_input_change(&mut self) {}
+
+    /// Return whether this stage modifies the images passed to downstream tools when active.
+    fn modifies_downstream_images(&self) -> bool {
+        true
+    }
+
+    /// Return whether applying `message` to this active stage would change the images passed
+    /// to downstream tools.
+    fn preview_message_affects_downstream_images(
+        &mut self,
+        _message: &PipelineObjectMessage,
+    ) -> bool {
+        self.modifies_downstream_images()
+    }
+
     /// Get overlay elements to render on the primary viewer.
     /// Returns None if the tool doesn't produce overlays.
     fn get_overlays(&self, _id: ToolId) -> Option<ToolOverlay> {

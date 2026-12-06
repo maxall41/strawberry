@@ -67,12 +67,10 @@ pub fn spawn_message_processor<V: FrontendMessageHandler>(
                         let mut locked = state
                             .write()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if *locked != new_state {
-                            *locked = new_state.clone();
-                            drop(locked);
-                            view.on_state_changed(&new_state, cx);
-                            cx.notify();
-                        }
+                        *locked = new_state.clone();
+                        drop(locked);
+                        view.on_state_changed(&new_state, cx);
+                        cx.notify();
                     })
                     .is_err()
             {

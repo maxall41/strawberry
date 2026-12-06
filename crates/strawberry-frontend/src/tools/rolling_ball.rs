@@ -176,7 +176,7 @@ impl FrontendMessageHandler for RollingBallView {
                     eprintln!("Cannot display ball_radius in the numeric control");
                     return;
                 };
-                c.value = display_value;
+                c.set_value(display_value);
                 cx.notify();
             });
         }

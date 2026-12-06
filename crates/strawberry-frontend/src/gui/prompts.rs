@@ -4,7 +4,7 @@
 )]
 
 use gpui::{AsyncWindowContext, PromptLevel};
-use strawberry_types::{DraftResolution, ExportScope, Shape};
+use strawberry_types::{DraftResolution, ExportScope, InputChangeConfirmation, Shape};
 
 /// How the user chose to load several images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -143,6 +143,43 @@ pub async fn ask_trace_draft_resolution(cx: &mut AsyncWindowContext) -> Option<D
             ("Commit Drafts and Save", DraftResolution::Commit),
             ("Discard Drafts and Save", DraftResolution::Discard),
         ],
+    )
+    .await
+}
+
+/// Ask the user to confirm resetting downstream tools whose input is about to change.
+pub async fn confirm_input_change(
+    cx: &mut AsyncWindowContext,
+    confirmation: &InputChangeConfirmation,
+) -> bool {
+    let (message, detail) = match confirmation.affected.as_slice() {
+        [tool] => (
+            format!("Reset {}?", tool.label),
+            format!(
+                "Changing its input discards {} in {}.",
+                tool.impact, tool.label
+            ),
+        ),
+        tools => {
+            let summary: Vec<_> = tools
+                .iter()
+                .map(|tool| format!("{} ({})", tool.label, tool.impact))
+                .collect();
+            (
+                "Reset affected tools?".to_owned(),
+                format!(
+                    "Changing their input discards state in: {}.",
+                    summary.join(", ")
+                ),
+            )
+        }
+    };
+    confirm(
+        cx,
+        PromptLevel::Warning,
+        &message,
+        Some(&detail),
+        "Reset and Continue",
     )
     .await
 }

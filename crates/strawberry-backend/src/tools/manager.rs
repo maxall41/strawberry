@@ -6,12 +6,17 @@ use super::{
 use crate::utils::pipeline_io::{self, SavedTool};
 use anyhow::{Context as _, anyhow, ensure};
 use indexmap::IndexMap;
-use std::{collections::HashMap, mem, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    mem,
+    path::Path,
+    sync::Arc,
+};
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
     BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection, ChannelSet, InputGeometry,
-    PendingProcessing, PipelineState, Position, ToolBackend, ToolChannels, ToolId, ToolState,
-    ToolSummary, get_tool_instance_labels,
+    PendingProcessing, PipelineObjectMessage, PipelineState, Position, ToolBackend, ToolChannels,
+    ToolId, ToolResetNotice, ToolState, ToolSummary, get_tool_instance_labels,
 };
 use tokio::sync::watch;
 
@@ -66,6 +71,60 @@ impl InstanceChannels {
     }
 }
 
+/// A pipeline edit that can change the image input of downstream tools.
+pub enum GuardedMutation {
+    RemoveTool(ToolId),
+    MoveTool {
+        id: ToolId,
+        before: Option<ToolId>,
+    },
+    SetEnabled {
+        id: ToolId,
+        enabled: bool,
+    },
+    ToggleToolChannel {
+        id: ToolId,
+        channel: usize,
+    },
+    ToolMessage {
+        id: ToolId,
+        message: PipelineObjectMessage,
+    },
+}
+
+impl GuardedMutation {
+    /// Return the tool directly targeted by this edit.
+    #[must_use]
+    pub const fn get_target_tool(&self) -> ToolId {
+        match *self {
+            Self::RemoveTool(id)
+            | Self::MoveTool { id, .. }
+            | Self::SetEnabled { id, .. }
+            | Self::ToggleToolChannel { id, .. }
+            | Self::ToolMessage { id, .. } => id,
+        }
+    }
+}
+
+/// A downstream tool whose state must be reset before applying a guarded edit.
+pub struct AffectedTool {
+    pub id: ToolId,
+    pub notice: ToolResetNotice,
+}
+
+/// A guarded pipeline edit awaiting user confirmation before resetting affected tools.
+pub struct PendingInputChange {
+    pub id: u64,
+    pub mutation: GuardedMutation,
+    pub affected_ids: HashSet<ToolId>,
+}
+
+/// Source and destination indices for reordering a tool in the stack.
+struct MoveSpan {
+    from: usize,
+    to: usize,
+}
+
 pub struct ToolInstance {
     pub(crate) backend: Box<dyn ToolBackend>,
     tool_state_sender: watch::Sender<ToolState>,
@@ -108,14 +167,33 @@ impl ToolInstance {
             .retain_cached_channels(&channels.get_processed_channels());
         Ok(())
     }
+    /// Return whether the tool has at least one selected channel (or takes the whole input).
+    #[must_use]
+    pub fn has_selected_channels(&self) -> bool {
+        self.channels
+            .get_tool_channels()
+            .is_none_or(|channels| !channels.get_selection().is_empty())
+    }
+    /// Return whether toggling `channel` is currently valid for this tool.
+    #[must_use]
+    pub fn can_toggle_channel(&self, channel: usize) -> bool {
+        self.channels
+            .get_tool_channels()
+            .is_some_and(|channels| channels.clone().toggle_channel(channel).is_ok())
+    }
     /// Return whether the pipeline runs this tool: it is enabled and selects some channel.
     #[must_use]
     pub fn is_active_stage(&self) -> bool {
-        self.backend.is_enabled()
-            && self
-                .channels
-                .get_tool_channels()
-                .is_none_or(|channels| !channels.get_selection().is_empty())
+        self.backend.is_enabled() && self.has_selected_channels()
+    }
+    /// Return whether this stage is active and modifies the images passed downstream.
+    #[must_use]
+    pub fn is_active_image_stage(&self) -> bool {
+        self.is_active_stage() && self.backend.modifies_downstream_images()
+    }
+    /// Force-publish the current state so cancelled frontend controls snap back.
+    pub fn republish_state(&self) {
+        self.tool_state_sender.send_replace(self.backend.get_state());
     }
     /// Replace the channel selection with one read from a pipeline archive, where `None` means
     /// every channel.
@@ -298,8 +376,8 @@ impl ToolManager {
         }
         self.tools.shift_remove(&id);
     }
-    /// Move a tool and return the first affected stack index if its position changed.
-    pub fn move_tool(&mut self, id: ToolId, before: Option<ToolId>) -> Option<usize> {
+    /// Resolve the current and target stack indices for moving `id` before `before`.
+    fn resolve_move_span(&self, id: ToolId, before: Option<ToolId>) -> Option<MoveSpan> {
         let from = self.tools.get_index_of(&id)?;
         let to = match before {
             Some(before) => {
@@ -312,11 +390,121 @@ impl ToolManager {
             }
             None => self.tools.len().saturating_sub(1),
         };
-        if from == to {
-            return None;
+        (from != to).then_some(MoveSpan { from, to })
+    }
+    /// Move a tool and return the first affected stack index if its position changed.
+    pub fn move_tool(&mut self, id: ToolId, before: Option<ToolId>) -> Option<usize> {
+        let span = self.resolve_move_span(id, before)?;
+        self.tools.move_index(span.from, span.to);
+        Some(span.from.min(span.to))
+    }
+    /// Collect downstream tools after `index` that report an input-change impact.
+    fn collect_downstream_impacts(&self, index: usize) -> Vec<AffectedTool> {
+        let labels = self.get_tool_labels();
+        self.tools
+            .iter()
+            .zip(labels)
+            .skip(index.saturating_add(1))
+            .filter_map(|((&id, tool), label)| {
+                let impact = tool.get_input_change_impact()?;
+                Some(AffectedTool {
+                    id,
+                    notice: ToolResetNotice { label, impact },
+                })
+            })
+            .collect()
+    }
+    /// Return the ordered active image-modifying tools strictly before `target` in `order`.
+    fn collect_upstream_image_stages(&self, order: &[ToolId], target: ToolId) -> Vec<ToolId> {
+        order
+            .iter()
+            .copied()
+            .take_while(|&id| id != target)
+            .filter(|id| {
+                self.tools
+                    .get(id)
+                    .is_some_and(ToolInstance::is_active_image_stage)
+            })
+            .collect()
+    }
+    /// Identify tools whose input-dependent state will be discarded by applying `mutation`.
+    pub fn find_input_change_impacts(&mut self, mutation: &GuardedMutation) -> Vec<AffectedTool> {
+        match mutation {
+            GuardedMutation::RemoveTool(id) => {
+                let Some((index, _, tool)) = self.tools.get_full(id) else {
+                    return Vec::new();
+                };
+                if !tool.is_active_image_stage() {
+                    return Vec::new();
+                }
+                self.collect_downstream_impacts(index)
+            }
+            GuardedMutation::SetEnabled { id, enabled } => {
+                let Some((index, _, tool)) = self.tools.get_full(id) else {
+                    return Vec::new();
+                };
+                if tool.is_enabled() == *enabled
+                    || !tool.has_selected_channels()
+                    || !tool.modifies_downstream_images()
+                {
+                    return Vec::new();
+                }
+                self.collect_downstream_impacts(index)
+            }
+            GuardedMutation::ToggleToolChannel { id, channel } => {
+                let Some((index, _, tool)) = self.tools.get_full(id) else {
+                    return Vec::new();
+                };
+                if !tool.is_enabled()
+                    || !tool.modifies_downstream_images()
+                    || !tool.can_toggle_channel(*channel)
+                {
+                    return Vec::new();
+                }
+                self.collect_downstream_impacts(index)
+            }
+            GuardedMutation::ToolMessage { id, message } => {
+                let Some(index) = self.tools.get_index_of(id) else {
+                    return Vec::new();
+                };
+                let downstream = self.collect_downstream_impacts(index);
+                if downstream.is_empty() {
+                    return Vec::new();
+                }
+                let Some(tool) = self.tools.get_mut(id) else {
+                    return Vec::new();
+                };
+                if !tool.is_active_stage() || !tool.preview_message_affects_downstream_images(message)
+                {
+                    return Vec::new();
+                }
+                downstream
+            }
+            GuardedMutation::MoveTool { id, before } => {
+                let Some(span) = self.resolve_move_span(*id, *before) else {
+                    return Vec::new();
+                };
+                let original_order: Vec<ToolId> = self.tools.keys().copied().collect();
+                let mut reordered = original_order.clone();
+                let moved = reordered.remove(span.from);
+                reordered.insert(span.to, moved);
+                let labels = self.get_tool_labels();
+                self.tools
+                    .iter()
+                    .zip(labels)
+                    .filter_map(|((&tool_id, tool), label)| {
+                        let impact = tool.get_input_change_impact()?;
+                        let before_stages =
+                            self.collect_upstream_image_stages(&original_order, tool_id);
+                        let after_stages = self.collect_upstream_image_stages(&reordered, tool_id);
+                        (before_stages != after_stages).then_some(AffectedTool {
+                            id: tool_id,
+                            notice: ToolResetNotice { label, impact },
+                        })
+                    })
+                    .collect()
+            }
         }
-        self.tools.move_index(from, to);
-        Some(from.min(to))
     }
     /// Toggle one input channel of a tool, returning its stack index when the change needs
     /// processing because the tool is enabled.

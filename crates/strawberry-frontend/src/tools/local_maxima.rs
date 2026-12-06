@@ -357,7 +357,7 @@ impl FrontendMessageHandler for LocalMaximaView {
                     eprintln!("Cannot display min_distance in the numeric control");
                     return;
                 };
-                c.value = display_value;
+                c.set_value(display_value);
                 cx.notify();
             });
         }
@@ -367,7 +367,7 @@ impl FrontendMessageHandler for LocalMaximaView {
                 ThresholdType::None => 0.0,
             };
             ctrl.update(cx, |c, cx| {
-                c.value = threshold_value;
+                c.set_value(threshold_value);
                 cx.notify();
             });
         }

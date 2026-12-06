@@ -257,6 +257,20 @@ pub struct PlaneProgress {
     pub total: usize,
 }
 
+/// Describes state a single tool will discard when its upstream input changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResetNotice {
+    pub label: String,
+    pub impact: String,
+}
+
+/// Requests user confirmation before an edit resets input-dependent downstream tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputChangeConfirmation {
+    pub id: u64,
+    pub affected: Vec<ToolResetNotice>,
+}
+
 #[derive(Debug, Clone)]
 pub enum FrontendMessage {
     ToolEvent { id: super::ToolId, event: Box<Self> },
@@ -266,6 +280,7 @@ pub enum FrontendMessage {
     PipelineProgress(PipelineProgress),
     PipelineFinished,
     LostChannelsWarning(String),
+    ConfirmInputChange(InputChangeConfirmation),
 }
 
 impl FrontendMessage {
@@ -308,6 +323,10 @@ pub enum PipelineCommand {
     ToolMessage {
         id: super::ToolId,
         message: PipelineObjectMessage,
+    },
+    ResolveInputChange {
+        id: u64,
+        confirmed: bool,
     },
     SubscribePipeline(
         tokio::sync::oneshot::Sender<tokio::sync::watch::Receiver<super::PipelineState>>,

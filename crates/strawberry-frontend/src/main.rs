@@ -34,6 +34,7 @@ use gui::icon::Icon;
 use gui::palette::{CommandPalette, PaletteDismissed};
 use gui::prompts::{
     ImportChoice, ask_export_scope, ask_image_arrangement, confirm_discard_annotations,
+    confirm_input_change,
 };
 use gui::sidebar::{ToolSelected, ToolSidebar};
 use gui::theme;
@@ -55,8 +56,8 @@ use std::{mem, panic, ptr};
 use strawberry_backend::{Pipeline, hyperstack::collect_file_names};
 use strawberry_types::{
     AnnotationCommand, AnnotationSnapshot, CanvasTarget, Coordinates, ExportScope, FeedbackLevel,
-    FrontendMessage, ImageArrangement, ManualAnnotationTool, OutputFrame, PipelineCommand,
-    PipelineProgress, PlaneProgress, Shape,
+    FrontendMessage, ImageArrangement, InputChangeConfirmation, ManualAnnotationTool, OutputFrame,
+    PipelineCommand, PipelineProgress, PlaneProgress, Shape,
     overlay::{CircleStyle, OverlayCollection, OverlayElement},
 };
 use tokio::{
@@ -571,6 +572,7 @@ impl PrimaryViewer {
                 let mut latest_snap = None;
                 let mut toasts = Vec::new();
                 let mut latest_lost_channels = None;
+                let mut latest_input_change = None;
                 let mut activity_events = Vec::new();
 
                 loop {
@@ -589,6 +591,9 @@ impl PrimaryViewer {
                             FrontendMessage::PipelineFinished => activity_events.push(None),
                             FrontendMessage::LostChannelsWarning(text) => {
                                 latest_lost_channels = Some(text);
+                            }
+                            FrontendMessage::ConfirmInputChange(confirmation) => {
+                                latest_input_change = Some(confirmation);
                             }
                             FrontendMessage::ToolEvent { event, .. } => match *event {
                                 FrontendMessage::UserFeedback(text, level) => {
@@ -616,6 +621,7 @@ impl PrimaryViewer {
                     && latest_snap.is_none()
                     && toasts.is_empty()
                     && latest_lost_channels.is_none()
+                    && latest_input_change.is_none()
                     && activity_events.is_empty()
                 {
                     if closed {
@@ -630,6 +636,9 @@ impl PrimaryViewer {
                     }
                     if let Some(text) = latest_lost_channels {
                         this.show_lost_channels_toast(text, cx);
+                    }
+                    if let Some(confirmation) = latest_input_change {
+                        this.prompt_input_change(confirmation, window, cx);
                     }
                     for event in activity_events {
                         match event {
@@ -690,6 +699,24 @@ impl PrimaryViewer {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Prompt the user to confirm resetting downstream tools for a pending pipeline edit.
+    fn prompt_input_change(
+        &self,
+        confirmation: InputChangeConfirmation,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let sender = self.command_sender.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = confirm_input_change(cx, &confirmation).await;
+            let _ = sender.send(PipelineCommand::ResolveInputChange {
+                id: confirmation.id,
+                confirmed,
+            });
         })
         .detach();
     }
