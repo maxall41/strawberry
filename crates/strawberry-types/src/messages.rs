@@ -280,7 +280,6 @@ pub enum FrontendMessage {
     PipelineProgress(PipelineProgress),
     PipelineFinished,
     LostChannelsWarning(String),
-    ConfirmInputChange(InputChangeConfirmation),
 }
 
 impl FrontendMessage {
@@ -328,6 +327,9 @@ pub enum PipelineCommand {
         id: u64,
         confirmed: bool,
     },
+    SubscribeInputChange(
+        tokio::sync::oneshot::Sender<tokio::sync::watch::Receiver<Option<InputChangeConfirmation>>>,
+    ),
     SubscribePipeline(
         tokio::sync::oneshot::Sender<tokio::sync::watch::Receiver<super::PipelineState>>,
     ),

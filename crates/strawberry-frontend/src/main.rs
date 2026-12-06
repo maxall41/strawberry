@@ -560,6 +560,37 @@ impl PrimaryViewer {
             eprintln!("Failed to request overlays: {e}");
         }
 
+        let (reply, input_change_subscription) = oneshot::channel();
+        let _ = self
+            .command_sender
+            .send(PipelineCommand::SubscribeInputChange(reply));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(mut receiver) = input_change_subscription.await else {
+                return;
+            };
+            let mut prompted_id = None;
+            loop {
+                let confirmation = receiver.borrow_and_update().clone();
+                if let Some(confirmation) = confirmation
+                    && prompted_id != Some(confirmation.id)
+                {
+                    prompted_id = Some(confirmation.id);
+                    if this
+                        .update_in(cx, |this, window, cx| {
+                            this.prompt_input_change(confirmation, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn_in(window, async move |this, cx| {
             let mut closed = false;
             loop {
@@ -572,7 +603,6 @@ impl PrimaryViewer {
                 let mut latest_snap = None;
                 let mut toasts = Vec::new();
                 let mut latest_lost_channels = None;
-                let mut latest_input_change = None;
                 let mut activity_events = Vec::new();
 
                 loop {
@@ -591,9 +621,6 @@ impl PrimaryViewer {
                             FrontendMessage::PipelineFinished => activity_events.push(None),
                             FrontendMessage::LostChannelsWarning(text) => {
                                 latest_lost_channels = Some(text);
-                            }
-                            FrontendMessage::ConfirmInputChange(confirmation) => {
-                                latest_input_change = Some(confirmation);
                             }
                             FrontendMessage::ToolEvent { event, .. } => match *event {
                                 FrontendMessage::UserFeedback(text, level) => {
@@ -621,7 +648,6 @@ impl PrimaryViewer {
                     && latest_snap.is_none()
                     && toasts.is_empty()
                     && latest_lost_channels.is_none()
-                    && latest_input_change.is_none()
                     && activity_events.is_empty()
                 {
                     if closed {
@@ -636,9 +662,6 @@ impl PrimaryViewer {
                     }
                     if let Some(text) = latest_lost_channels {
                         this.show_lost_channels_toast(text, cx);
-                    }
-                    if let Some(confirmation) = latest_input_change {
-                        this.prompt_input_change(confirmation, window, cx);
                     }
                     for event in activity_events {
                         match event {

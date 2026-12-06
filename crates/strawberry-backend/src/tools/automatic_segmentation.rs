@@ -1229,9 +1229,7 @@ impl AutomaticSegmentation {
     fn receive_commands(&mut self, message: ToolInput) -> Result<()> {
         match message {
             ToolInput::Message(PipelineObjectMessage::AutomaticSegmentationMessage(message)) => {
-                if let Err(error) = self.handle(message) {
-                    self.error(&error);
-                }
+                self.handle(message).context("Segmentation")?;
             }
             ToolInput::InteractionStart(x, y)
                 if self.state.is_enabled && self.state.training && !self.importing_dataset() =>
@@ -1479,7 +1477,7 @@ impl ToolBackend for AutomaticSegmentation {
     /// Describe user state that will be discarded if an upstream change alters this stage's input.
     fn get_input_change_impact(&self) -> Option<String> {
         let has_strokes = self.state.annotation_count() > 0
-            || !self.samples.is_empty()
+            || self.stroke.is_some()
             || self.dataset_job.is_some();
         let has_model = self.model.is_some() || self.training_job.is_some();
         match (has_strokes, has_model) {
@@ -1508,7 +1506,6 @@ impl ToolBackend for AutomaticSegmentation {
         self.current = None;
         self.stroke = None;
         self.annotation_masks.clear();
-        self.cache.invalidate_all();
         self.overlays_dirty = true;
     }
     /// Report that segmentation only modifies downstream images when running inference with a model.
@@ -1526,9 +1523,21 @@ impl ToolBackend for AutomaticSegmentation {
         let importing = self.importing_dataset();
         match message {
             AutomaticSegmentationMessage::SetTraining(training) => {
-                !importing && *training != self.state.training && self.model.is_some()
+                !importing
+                    && *training != self.state.training
+                    && (self.model.is_some() || (!*training && self.training_job.is_some()))
             }
             AutomaticSegmentationMessage::LoadModel(_) => !importing && !self.state.training,
+            AutomaticSegmentationMessage::TrainModel => {
+                !importing && !self.state.training && self.training_job.is_none()
+            }
+            AutomaticSegmentationMessage::LoadDataset(_, DatasetImportMode::Replace) => {
+                !importing
+                    && !self.state.training
+                    && self.model.is_some()
+                    && self.dataset_job.is_none()
+                    && self.training_job.is_none()
+            }
             _ if self.state.training || self.model.is_none() => false,
             AutomaticSegmentationMessage::SetOutputMode(mode) => *mode != self.state.output_mode,
             AutomaticSegmentationMessage::SetOutputClass(id) => {

@@ -82,6 +82,8 @@ pub struct Pipeline {
     fallback_compositor: GpuCompositor,
     /// Deferred edit waiting for user confirmation to reset downstream tools.
     pending_input_change: Option<PendingInputChange>,
+    /// Publishes the active input-change confirmation request without broadcast lag loss.
+    input_change_sender: watch::Sender<Option<InputChangeConfirmation>>,
     /// Monotonic identifier for pending input-change confirmation prompts.
     next_confirmation_id: u64,
 }
@@ -99,6 +101,7 @@ impl Pipeline {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = broadcast::channel(1000);
         let (frame_tx, frame_rx) = watch::channel(None);
+        let (input_change_tx, _) = watch::channel(None);
 
         let gpu_image_processor = Arc::new(GpuImageProcessor::new().await?);
 
@@ -122,6 +125,7 @@ impl Pipeline {
             fallback_compositor: GpuCompositor::new(gpu_image_processor.clone()).await?,
             colorspace_converter: GpuColorspaceConverter::new(gpu_image_processor).await?,
             pending_input_change: None,
+            input_change_sender: input_change_tx,
             next_confirmation_id: 1,
         };
 
@@ -486,6 +490,9 @@ impl Pipeline {
             PipelineCommand::ResolveInputChange { id, confirmed } => {
                 self.handle_resolve_input_change(id, confirmed, pending_processing_from);
             }
+            PipelineCommand::SubscribeInputChange(reply) => {
+                let _ = reply.send(self.input_change_sender.subscribe());
+            }
             PipelineCommand::SubscribePipeline(reply) => {
                 self.overlays_dirty |= self.tool_manager.publish();
                 let _ = reply.send(self.tool_manager.subscribe_pipeline_state());
@@ -569,6 +576,12 @@ impl Pipeline {
         let _ = reply.send(result.map_err(|error| format!("{error:#}")));
     }
 
+    /// Clear any pending input-change confirmation and notify confirmation subscribers.
+    fn clear_pending_input_change(&mut self) {
+        self.pending_input_change = None;
+        self.input_change_sender.send_replace(None);
+    }
+
     /// Apply a guarded edit when no downstream tools are affected, or defer it for confirmation.
     fn handle_guarded_mutation(
         &mut self,
@@ -587,12 +600,16 @@ impl Pipeline {
         self.request_input_change_confirmation(mutation, affected);
     }
 
-    /// Store a deferred edit and emit a confirmation request listing every affected tool.
+    /// Store a deferred edit and publish a confirmation request listing every affected tool.
     fn request_input_change_confirmation(
         &mut self,
         mutation: GuardedMutation,
         affected: Vec<AffectedTool>,
     ) {
+        if self.input_change_sender.receiver_count() == 0 {
+            self.republish_cancelled_mutation(&mutation);
+            return;
+        }
         let id = self.next_confirmation_id;
         self.next_confirmation_id = self.next_confirmation_id.wrapping_add(1).max(1);
         let affected_ids = affected.iter().map(|tool| tool.id).collect();
@@ -602,14 +619,11 @@ impl Pipeline {
             mutation,
             affected_ids,
         });
-        let _ = self
-            .output_sender
-            .send(FrontendMessage::ConfirmInputChange(
-                InputChangeConfirmation {
-                    id,
-                    affected: notices,
-                },
-            ));
+        self.input_change_sender
+            .send_replace(Some(InputChangeConfirmation {
+                id,
+                affected: notices,
+            }));
     }
 
     /// Apply or cancel a deferred pipeline edit once the user answers its confirmation prompt.
@@ -625,6 +639,7 @@ impl Pipeline {
         else {
             return;
         };
+        self.input_change_sender.send_replace(None);
         if !confirmed {
             self.republish_cancelled_mutation(&pending.mutation);
             return;
@@ -639,7 +654,8 @@ impl Pipeline {
             self.request_input_change_confirmation(pending.mutation, current_affected);
             return;
         }
-        if !current_affected.is_empty() {
+        let applied = self.apply_guarded_mutation(pending.mutation, pending_processing_from);
+        if applied && !current_affected.is_empty() {
             self.cancel_canvas_input();
             for affected in &current_affected {
                 if let Some((index, _, tool)) = self.tool_manager.tools.get_full_mut(&affected.id) {
@@ -652,27 +668,38 @@ impl Pipeline {
             }
             self.overlays_dirty = true;
         }
-        self.apply_guarded_mutation(pending.mutation, pending_processing_from);
     }
 
-    /// Execute a pipeline mutation after any required confirmation has been granted.
+    /// Execute a pipeline mutation after any required confirmation has been granted, returning
+    /// whether the mutation succeeded.
     fn apply_guarded_mutation(
         &mut self,
         mutation: GuardedMutation,
         pending_processing_from: &mut PendingProcessing,
-    ) {
+    ) -> bool {
         match mutation {
-            GuardedMutation::RemoveTool(id) => self.tool_manager.remove_tool(id),
+            GuardedMutation::RemoveTool(id) => {
+                let existed = self.tool_manager.tools.contains_key(&id);
+                self.tool_manager.remove_tool(id);
+                existed
+            }
             GuardedMutation::MoveTool { id, before } => {
-                if let Some(index) = self.tool_manager.move_tool(id, before) {
+                self.tool_manager.move_tool(id, before).is_some_and(|index| {
                     pending_processing_from.request_processing(index);
-                }
+                    true
+                })
             }
             GuardedMutation::ToggleToolChannel { id, channel } => {
                 match self.tool_manager.toggle_channel(id, channel) {
-                    Ok(Some(index)) => pending_processing_from.request_processing(index),
-                    Ok(None) => {}
-                    Err(error) => self.report_error("Channel selection failed", &error),
+                    Ok(Some(index)) => {
+                        pending_processing_from.request_processing(index);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        self.report_error("Channel selection failed", &error);
+                        false
+                    }
                 }
             }
             GuardedMutation::SetEnabled { id, enabled } => self.handle_set_enabled(id, enabled),
@@ -688,34 +715,42 @@ impl Pipeline {
     }
 
     /// Enable or disable a tool, transferring canvas focus when enabling a labeling stage.
-    fn handle_set_enabled(&mut self, id: ToolId, enabled: bool) {
+    fn handle_set_enabled(&mut self, id: ToolId, enabled: bool) -> bool {
         let Some(tool) = self.tool_manager.tools.get_mut(&id) else {
-            return;
+            return false;
         };
+        if tool.is_enabled() == enabled {
+            return false;
+        }
         tool.set_enabled(enabled);
         if !enabled {
             tool.cancel_interaction();
             if self.gesture_owner == Some(GestureOwner::Tool(id)) {
-                self.pending_input_change = None;
-        self.gesture_owner = None;
+                self.gesture_owner = None;
             }
         } else if tool.is_labeling() {
             self.tool_manager.select(Some(id));
         }
+        true
     }
 
     /// Deliver one tool message and select the tool if it enters labeling mode.
-    fn handle_tool_message(&mut self, id: ToolId, message: PipelineObjectMessage) {
+    fn handle_tool_message(&mut self, id: ToolId, message: PipelineObjectMessage) -> bool {
         let Some(tool) = self.tool_manager.tools.get_mut(&id) else {
-            return;
+            return false;
         };
         let was_labeling = tool.is_labeling();
         match tool.handle_message(message) {
-            Ok(()) if !was_labeling && tool.is_labeling() => {
-                self.tool_manager.select(Some(id));
+            Ok(()) => {
+                if !was_labeling && tool.is_labeling() {
+                    self.tool_manager.select(Some(id));
+                }
+                true
             }
-            Err(error) => self.report_error("Tool command failed", &error),
-            Ok(()) => {}
+            Err(error) => {
+                self.report_error("Tool command failed", &error);
+                false
+            }
         }
     }
 
@@ -758,7 +793,7 @@ impl Pipeline {
             .load_pipeline(path, cli, self.view.position())
             .await;
         if result.is_ok() {
-            self.pending_input_change = None;
+            self.clear_pending_input_change();
             self.cancel_canvas_input();
             for tool in self.tool_manager.tools.values_mut() {
                 if !self.input_images.is_empty() {
@@ -886,7 +921,7 @@ impl Pipeline {
             tool.replace_input(images.get_shape());
             tool.reset_input_channel_count();
         }
-        self.pending_input_change = None;
+        self.clear_pending_input_change();
         self.gesture_owner = None;
         self.annotation_editor = AnnotationEditor::default();
         self.tool_manager.clear_stage_input_geometries();

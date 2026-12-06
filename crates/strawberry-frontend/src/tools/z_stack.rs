@@ -1,6 +1,8 @@
 use std::sync::{Arc, PoisonError, RwLock};
 
-use gpui::{App, Context, FocusHandle, Focusable, Window, prelude::*};
+use gpui::{
+    App, Context, FocusHandle, Focusable, MouseButton, MouseDownEvent, Window, div, prelude::*,
+};
 use strawberry_processing::z_stack::ZStackMethod;
 use strawberry_types::{
     CommandSender, PipelineObjectMessage, ToolFrontend, ToolId, ToolState, ZStackMessage,
@@ -77,32 +79,47 @@ impl Render for ZStackView {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .method;
-        let methods = [
-            (ZStackMethod::Sobel, "Sobel"),
-            (ZStackMethod::Average, "Average"),
-            (ZStackMethod::Max, "Max"),
-            (ZStackMethod::Wavelet, "Wavelet"),
+        let method_rows = [
+            [
+                (ZStackMethod::Sobel, "Sobel"),
+                (ZStackMethod::Average, "Average"),
+            ],
+            [
+                (ZStackMethod::Max, "Max"),
+                (ZStackMethod::Wavelet, "Wavelet"),
+            ],
         ];
         tool_panel::panel()
-            .track_focus(&self.base.focus_handle)
+            .track_focus(&self.focus_handle(cx))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                    this.base.select();
+                    this.focus_handle(cx).focus(window, cx);
+                }),
+            )
             .child(
-                tool_panel::section("Method").child(tool_panel::segmented().children(
-                    methods.into_iter().map(|(method, label)| {
-                        Button::new(label)
-                            .variant(ButtonVariant::Ghost)
-                            .compact()
-                            .flex_1()
-                            .min_w_0()
-                            .label(label)
-                            .selected(method == selected)
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                let message = PipelineObjectMessage::ZStackMessage(
-                                    ZStackMessage::SetMethod(method),
-                                );
-                                if let Err(error) = this.base.send_to_backend(message) {
-                                    eprintln!("Failed to set Z stack method: {error}");
-                                }
-                            }))
+                tool_panel::section("Method").child(tool_panel::segmented().flex_col().children(
+                    method_rows.into_iter().map(|row| {
+                        div().flex().gap_1().w_full().children(row.into_iter().map(
+                            |(method, label)| {
+                                Button::new(label)
+                                    .variant(ButtonVariant::Ghost)
+                                    .compact()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .label(label)
+                                    .selected(method == selected)
+                                    .on_click(cx.listener(move |this, _, _, _| {
+                                        let message = PipelineObjectMessage::ZStackMessage(
+                                            ZStackMessage::SetMethod(method),
+                                        );
+                                        if let Err(error) = this.base.send_to_backend(message) {
+                                            eprintln!("Failed to set Z stack method: {error}");
+                                        }
+                                    }))
+                            },
+                        ))
                     }),
                 )),
             )

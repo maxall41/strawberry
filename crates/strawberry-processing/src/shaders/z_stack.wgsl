@@ -9,7 +9,7 @@ struct ProjectionUniforms {
 @group(0) @binding(0) var<uniform> uniforms: ProjectionUniforms;
 @group(0) @binding(1) var<storage, read> input: array<u32>;
 @group(0) @binding(2) var<storage, read_write> output: array<u32>;
-@group(0) @binding(3) var<storage, read_write> accumulator: array<vec4<u32>>;
+@group(0) @binding(3) var<storage, read_write> accumulator: array<u32>;
 
 const SOBEL: u32 = 0u;
 const AVERAGE: u32 = 1u;
@@ -42,13 +42,23 @@ fn main(@builtin(global_invocation_id) id: vec3<u32>) {
     let pixel = input[index];
     if uniforms.method == SOBEL {
         let score = sobel_magnitude(i32(id.x), i32(id.y));
-        if uniforms.slice_index == 0u || score > bitcast<f32>(accumulator[index].x) {
-            accumulator[index].x = bitcast<u32>(score);
+        if uniforms.slice_index == 0u || score > bitcast<f32>(accumulator[index]) {
+            accumulator[index] = bitcast<u32>(score);
             output[index] = pixel;
         }
     } else if uniforms.method == AVERAGE {
-        let sum = accumulator[index] + unpack_pixel(pixel);
-        accumulator[index] = sum;
+        let base = index * 4u;
+        let unpacked = unpack_pixel(pixel);
+        let sum = vec4<u32>(
+            accumulator[base] + unpacked.x,
+            accumulator[base + 1u] + unpacked.y,
+            accumulator[base + 2u] + unpacked.z,
+            accumulator[base + 3u] + unpacked.w,
+        );
+        accumulator[base] = sum.x;
+        accumulator[base + 1u] = sum.y;
+        accumulator[base + 2u] = sum.z;
+        accumulator[base + 3u] = sum.w;
         if uniforms.slice_index + 1u == uniforms.slice_count {
             let count = uniforms.slice_count;
             output[index] = pack_pixel((sum + vec4<u32>(count / 2u)) / vec4<u32>(count));

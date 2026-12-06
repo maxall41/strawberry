@@ -233,6 +233,7 @@ pub trait ToolBackend: Send + Sync {
     }
 
     /// Discard state tied to the previous upstream input after an input change is confirmed.
+    /// The pipeline invalidates this tool's cache after calling this method.
     fn reset_for_input_change(&mut self) {}
 
     /// Return whether this stage modifies the images passed to downstream tools when active.

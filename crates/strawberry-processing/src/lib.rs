@@ -338,6 +338,21 @@ impl GpuImageProcessor {
         .await
     }
 
+    /// Write bytes into a GPU buffer through the checked error scopes.
+    pub(crate) async fn write_buffer(
+        &self,
+        buffer: &wgpu::Buffer,
+        offset: u64,
+        data: &[u8],
+        operation: &str,
+    ) -> Result<()> {
+        self.checked(operation, || {
+            self.queue.write_buffer(buffer, offset, data);
+            Ok(())
+        })
+        .await
+    }
+
     /// Create a command encoder through the checked GPU error scopes.
     pub(crate) async fn create_command_encoder(
         &self,

@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow};
+use bytemuck::cast_slice;
 use image::RgbaImage;
 use num_traits::ToPrimitive;
 use rayon::prelude::*;
@@ -210,9 +211,7 @@ pub(super) fn fuse(planes: &[Arc<RgbaImage>], first: &RgbaImage) -> Result<RgbaI
     synthesize_plane(&mut fused, &mut scratch, grid);
     drop(scratch);
 
-    Ok(reconstruct_clipped_image(
-        planes, first, &fused, weights, grid,
-    ))
+    reconstruct_clipped_image(planes, first.dimensions(), &fused, weights, grid)
 }
 
 /// Allocate a zero-initialized complex working buffer without panicking on OOM.
@@ -280,7 +279,7 @@ fn compute_channel_weights(planes: &[Arc<RgbaImage>]) -> ChannelWeights {
     let [sum_b, sum_g, sum_r] = planes
         .par_iter()
         .map(|plane| {
-            let pixels: &[[u8; 4]] = bytemuck::cast_slice(plane.as_raw());
+            let pixels: &[[u8; 4]] = cast_slice(plane.as_raw());
             pixels
                 .iter()
                 .fold([0u64; 3], |[b, g, r], &[pb, pg, pr, _]| {
@@ -327,7 +326,7 @@ fn fill_padded_plane(
     x_map: &[usize],
     buffer: &mut [Complex],
 ) {
-    let pixels: &[[u8; 4]] = bytemuck::cast_slice(plane.as_raw());
+    let pixels: &[[u8; 4]] = cast_slice(plane.as_raw());
     buffer
         .par_chunks_exact_mut(grid.padded_width)
         .enumerate()
@@ -560,20 +559,26 @@ fn average_approximation_subband(fused: &mut [Complex], grid: PaddedGrid, slice_
 /// Crop the real part of the inverse transform and restore each pixel via multi-channel clipping.
 fn reconstruct_clipped_image(
     planes: &[Arc<RgbaImage>],
-    first: &RgbaImage,
+    dimensions: (u32, u32),
     reconstructed: &[Complex],
     weights: ChannelWeights,
     grid: PaddedGrid,
-) -> RgbaImage {
+) -> Result<RgbaImage> {
     let slice_pixels: Vec<&[[u8; 4]]> = planes
         .iter()
-        .map(|plane| bytemuck::cast_slice(plane.as_raw()))
+        .map(|plane| cast_slice(plane.as_raw()))
         .collect();
-    let mut result = first.clone();
-    let row_bytes = grid.width.saturating_mul(4);
-    result
-        .as_mut()
-        .par_chunks_exact_mut(row_bytes)
+    let row_bytes = grid
+        .width
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("Output image row size overflow"))?;
+    let total_bytes = row_bytes
+        .checked_mul(grid.height)
+        .ok_or_else(|| anyhow!("Output image size overflow"))?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(total_bytes)?;
+    data.resize(total_bytes, 0);
+    data.par_chunks_exact_mut(row_bytes)
         .enumerate()
         .for_each(|(y, out_row)| {
             let padded_row_start = y
@@ -613,5 +618,6 @@ fn reconstruct_clipped_image(
                 *dst_pixel = best_pixel;
             }
         });
-    result
+    RgbaImage::from_raw(dimensions.0, dimensions.1, data)
+        .ok_or_else(|| anyhow!("Failed to create wavelet projection image"))
 }
