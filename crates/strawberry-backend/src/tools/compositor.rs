@@ -10,8 +10,8 @@ use strawberry_processing::{GpuImageProcessor, compositor::GpuCompositor};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, CompositorMessage, CompositorState, Dimension, FrontendMessage,
-    ImageCollection, PipelineObjectMessage, PlaneProgressExt, ReportPlaneProgress, ToolBackend,
-    ToolInput, ToolState,
+    ImageCollection, PipelineObjectMessage, PlaneProgressExt, ReportPlaneProgress, StageOutput,
+    ToolBackend, ToolInput, ToolState,
 };
 
 pub struct Compositor {
@@ -39,16 +39,16 @@ impl ToolBackend for Compositor {
     /// holding a single channel are left untouched.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         let channel_count = images.get_shape().c;
         self.state.channel_count = channel_count;
         if self.state.enabled_channels.len() < channel_count {
             self.state.enabled_channels.resize(channel_count, true);
         }
         if channel_count <= 1 {
-            return Ok(());
+            return Ok(StageOutput::new(images));
         }
         ensure!(
             self.state
@@ -68,7 +68,8 @@ impl ToolBackend for Compositor {
                 .collect();
             *lane = vec![Arc::new(self.compositer.composite_images(&enabled).await?)];
         }
-        images.replace_lanes(Dimension::C, lanes)
+        images.replace_lanes(Dimension::C, lanes)?;
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

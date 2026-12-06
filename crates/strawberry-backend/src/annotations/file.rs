@@ -31,7 +31,7 @@ struct AnnotationFile {
 enum LayerPayload {
     Counts {
         types: Vec<CountTypeEntry>,
-        positions: Vec<PositionEntry<CountGroups>>,
+        positions: Vec<PositionEntry<Vec<CountGroup>>>,
     },
     Traces {
         positions: Vec<PositionEntry<Vec<TracePath>>>,
@@ -50,7 +50,6 @@ struct CountGroup {
     markers: Vec<CountData>,
 }
 
-type CountGroups = Vec<CountGroup>;
 type TracePath = Vec<Vec<(u64, u64)>>;
 
 #[derive(Serialize, Deserialize)]
@@ -225,7 +224,7 @@ pub(super) fn load_layer(
 /// Reconstruct count records after checking types, dimensions, and pixel bounds.
 fn read_count_positions(
     types: Vec<CountTypeEntry>,
-    positions: Vec<PositionEntry<CountGroups>>,
+    positions: Vec<PositionEntry<Vec<CountGroup>>>,
     images: &ImageCollection,
 ) -> Result<AnnotationRecords> {
     let mut names = HashMap::new();

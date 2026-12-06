@@ -14,7 +14,7 @@ const DELETE_RADIUS: u64 = 6;
 
 impl AnnotationEditor {
     /// Apply the active click tool to an in-bounds image pixel.
-    pub(crate) fn click(&mut self, context: &AnnotationContext<'_>, x: u64, y: u64) -> Result<()> {
+    pub(crate) fn click(&mut self, context: &AnnotationContext, x: u64, y: u64) -> Result<()> {
         let Some(mode) = self.mode else {
             return Ok(());
         };
@@ -31,7 +31,7 @@ impl AnnotationEditor {
     /// Capture the lasso target and first point for this plane.
     pub(crate) fn start_gesture(
         &mut self,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
         x: u64,
         y: u64,
     ) -> Result<()> {
@@ -65,7 +65,7 @@ impl AnnotationEditor {
     /// Append a distinct point to the lasso that still owns the gesture.
     pub(crate) fn move_gesture(
         &mut self,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
         x: u64,
         y: u64,
     ) -> Result<()> {
@@ -80,7 +80,7 @@ impl AnnotationEditor {
     }
 
     /// Delete markers of the captured type within the completed lasso.
-    pub(crate) fn end_gesture(&mut self, context: &AnnotationContext<'_>) -> Result<()> {
+    pub(crate) fn end_gesture(&mut self, context: &AnnotationContext) -> Result<()> {
         let Some(lasso) = self.lasso.take() else {
             return Ok(());
         };
@@ -110,7 +110,7 @@ impl AnnotationEditor {
     }
 
     /// Add a marker to the active type, creating a manual count layer if needed.
-    fn place_count(&mut self, context: &AnnotationContext<'_>, point: (u64, u64)) -> Result<()> {
+    fn place_count(&mut self, context: &AnnotationContext, point: (u64, u64)) -> Result<()> {
         let id = self.ensure_edit_target(context.target.grid, AnnotationLayerKind::Counts)?;
         let key = AnnotationLayerKey::Manual(id);
         let AnnotationRecords::Counts(counts) = &self.get_manual(id, context.target.grid)?.records
@@ -137,7 +137,7 @@ impl AnnotationEditor {
     /// Delete nearby markers of the active type using the existing pixel-radius rule.
     fn delete_nearby_counts(
         &mut self,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
         (x, y): (u64, u64),
     ) -> Result<()> {
         let Some(id) = self.get_last_target(context.target.grid, AnnotationLayerKind::Counts)
@@ -178,7 +178,7 @@ impl AnnotationEditor {
     }
 
     /// Start or finish a segment using the exact displayed channel and input context.
-    fn trace_to_point(&mut self, context: &AnnotationContext<'_>, point: (u64, u64)) -> Result<()> {
+    fn trace_to_point(&mut self, context: &AnnotationContext, point: (u64, u64)) -> Result<()> {
         let id = self.ensure_edit_target(context.target.grid, AnnotationLayerKind::Traces)?;
         let Some(anchor) = self
             .first_point
@@ -239,7 +239,7 @@ impl AnnotationEditor {
         &mut self,
         target: AnnotationLayerTarget,
         edit: &AnnotationEdit,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<Option<(u64, u64)>> {
         let position = context.position();
         match *edit {
@@ -277,7 +277,7 @@ impl AnnotationEditor {
         &mut self,
         target: AnnotationLayerTarget,
         type_id: u16,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<()> {
         let (_, records) = self.get_records(target, context)?;
         let AnnotationRecords::Counts(counts) = records else {
@@ -300,7 +300,7 @@ impl AnnotationEditor {
         target: AnnotationLayerTarget,
         type_id: u16,
         index: usize,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<(u64, u64)> {
         let position = context.position();
         let (_, records) = self.get_records(target, context)?;
@@ -326,7 +326,7 @@ impl AnnotationEditor {
         &mut self,
         target: AnnotationLayerTarget,
         forward: bool,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<Option<(u64, u64)>> {
         let (_, records) = self.get_records(target, context)?;
         let AnnotationRecords::Counts(counts) = records else {

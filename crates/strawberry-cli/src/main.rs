@@ -841,7 +841,7 @@ impl CliProcessor {
                         .filter(|frame| {
                             frame.load_generation == expected_generation && frame.is_current
                         })
-                        .map(|frame| frame.shape);
+                        .map(|frame| frame.geometry.shape);
                     if let Some(shape) = shape {
                         return Ok(shape);
                     }

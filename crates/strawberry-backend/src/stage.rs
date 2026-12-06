@@ -1,12 +1,50 @@
+use std::collections::HashMap;
+
 use anyhow::Result;
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
-    CacheSlot, ChannelCaching, ChannelSet, FrontendMessage, ImageCollection, PipelineProgress,
-    ReportPlaneProgress, StageImages, ToolChannels,
+    CacheSlot, ChannelCaching, ChannelSet, FrontendMessage, ImageCollection, InputGeometry,
+    PipelineData, PipelineProgress, ReportPlaneProgress, StageOutput, ToolChannels, ToolId,
 };
 use tokio::sync::broadcast;
 
-use crate::tools::manager::{ChannelLossPolicy, InstanceChannels, ToolInstance};
+use super::tools::manager::{ChannelLossPolicy, InstanceChannels, ToolInstance};
+
+/// Accumulates image outputs, generated annotations, and stage input geometries for one pass.
+pub struct ProcessingPass {
+    pub data: PipelineData,
+    pub stage_geometries: HashMap<ToolId, InputGeometry>,
+}
+
+impl ProcessingPass {
+    /// Start a new processing pass from the loaded input images on the native grid.
+    #[must_use]
+    pub fn new(images: ImageCollection) -> Self {
+        Self {
+            data: PipelineData::from_images(images),
+            stage_geometries: HashMap::new(),
+        }
+    }
+
+    /// Record the stage's input geometry and apply its image and annotation outputs.
+    ///
+    /// # Errors
+    /// Returns an error if the stage produces annotations outside the output bounds.
+    pub fn finish_stage(
+        &mut self,
+        id: ToolId,
+        tool: &ToolInstance,
+        output: Option<StageOutput>,
+    ) -> Result<()> {
+        let geometry = self.data.get_geometry();
+        if let Some(output) = output {
+            self.stage_geometries.insert(id, geometry);
+            self.data.images = output.images;
+            tool.process_annotations(&mut self.data, id, geometry.shape, output.derived.as_deref());
+        }
+        self.data.validate_annotations()
+    }
+}
 
 /// Reports the stages of one processing pass. The total is counted before the pass, so it is
 /// corrected when a counted stage turns out to be bypassed, which only its input can reveal.
@@ -113,7 +151,7 @@ impl StageInput {
 /// The result of checking a tool's cache for one stage.
 pub enum CacheLookup {
     /// The stage's finished output, so the tool does not run.
-    Hit(StageImages),
+    Hit(StageOutput),
     /// Some or all of the output is missing. The tool processes `work`, and its result merges
     /// into `merge_target`: the full collection with any cached channels already merged in.
     Miss {
@@ -249,7 +287,7 @@ impl ToolInstance {
             }
         }
         if missing.is_empty() {
-            return Ok(CacheLookup::Hit(StageImages::new(merge_target)));
+            return Ok(CacheLookup::Hit(StageOutput::new(merge_target)));
         }
         let work = StageInput::Selected {
             images: images.select_channels(&missing)?,
@@ -271,11 +309,11 @@ impl ToolInstance {
         merge_target: ImageCollection,
         report: ReportPlaneProgress,
         gpu: &GpuImageProcessor,
-    ) -> Result<StageImages> {
+    ) -> Result<StageOutput> {
         self.discard_replaced_cache_entries(&work);
         let result = self
             .backend
-            .process_stage_images(work.get_images().clone(), report)
+            .process(work.get_images().clone(), report)
             .await;
         self.backend.acknowledge_processed_state();
         let output = result?;
@@ -285,7 +323,7 @@ impl ToolInstance {
         let merged = work.merge_output(merge_target, &output.images)?;
         let derived = output.derived.clone();
         self.store_stage_output(&work, output)?;
-        Ok(StageImages {
+        Ok(StageOutput {
             images: merged,
             derived,
         })
@@ -315,7 +353,7 @@ impl ToolInstance {
 
     /// Cache a run's output, splitting it into one entry per channel for tools that cache
     /// channels separately.
-    fn store_stage_output(&mut self, work: &StageInput, output: StageImages) -> Result<()> {
+    fn store_stage_output(&mut self, work: &StageInput, output: StageOutput) -> Result<()> {
         match work {
             StageInput::Selected {
                 channels,
@@ -329,7 +367,7 @@ impl ToolInstance {
                     self.backend.set_cached_output(
                         CacheSlot::Channel(channel),
                         &images.select_channels(&single)?,
-                        StageImages::new(output.images.select_channels(&single)?),
+                        StageOutput::new(output.images.select_channels(&single)?),
                     );
                 }
             }

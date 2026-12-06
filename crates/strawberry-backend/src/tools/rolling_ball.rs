@@ -10,7 +10,7 @@ use strawberry_processing::{GpuImageProcessor, rolling_ball::GpuRollingBall};
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, ImageCollection, PipelineObjectMessage, PlaneProgressExt, ReportPlaneProgress,
-    RollingBallMessage, RollingBallState, ToolBackend, ToolInput, ToolState,
+    RollingBallMessage, RollingBallState, StageOutput, ToolBackend, ToolInput, ToolState,
 };
 
 pub struct RollingBall {
@@ -37,9 +37,9 @@ impl ToolBackend for RollingBall {
     /// Subtract the configured rolling-ball background from every input plane.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         for image in images.planes_mut().report_progress(report_planes) {
             *image = Arc::new(
                 self.processor
@@ -47,7 +47,7 @@ impl ToolBackend for RollingBall {
                     .await?,
             );
         }
-        Ok(())
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

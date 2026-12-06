@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::collections::HashMap;
 
 use super::{
     base::{ToolBase, ToolEvents},
@@ -10,8 +10,8 @@ use image::RgbaImage;
 use lutz::{Pixel, lutz};
 use strawberry_types::{
     AnnotationLayer, AnnotationRecords, BackendToolType, CountAnnotations, CountData, CounterState,
-    ImageAnnotations, ImageCollection, PerPosition, PipelineData, PlaneProgressExt,
-    ReportPlaneProgress, Shape, StageImages, ToolBackend, ToolId, ToolInput, ToolState,
+    ImageCollection, PerPosition, PipelineData, PlaneProgressExt, ReportPlaneProgress, Shape,
+    StageOutput, ToolBackend, ToolId, ToolInput, ToolState,
 };
 
 const DETECTION_TYPE: u16 = 1;
@@ -57,11 +57,11 @@ impl ToolBackend for Counter {
     }
 
     /// Measure the selected input channels and retain their unchanged image planes.
-    async fn process_stage_images(
+    async fn process(
         &mut self,
         images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<StageImages> {
+    ) -> anyhow::Result<StageOutput> {
         let mut detected = PerPosition::<HashMap<u16, Vec<CountData>>>::default();
         let planes = images.get_shape().coordinates().zip(images.planes());
         for (coordinates, plane) in planes.report_progress(report_planes) {
@@ -74,16 +74,14 @@ impl ToolBackend for Counter {
                     .extend(counts);
             }
         }
-        Ok(StageImages {
+        Ok(StageOutput::with_annotations(
             images,
-            derived: ImageAnnotations {
-                detections: Some(Arc::new(CountAnnotations {
-                    counts: detected,
-                    names: HashMap::from([(DETECTION_TYPE, "Detections".into())]),
-                    visibility: HashMap::new(),
-                })),
-            },
-        })
+            AnnotationRecords::Counts(CountAnnotations {
+                counts: detected,
+                names: HashMap::from([(DETECTION_TYPE, "Detections".into())]),
+                visibility: HashMap::new(),
+            }),
+        ))
     }
 
     /// Contribute the measurement from this stage run to the forward annotation stream.
@@ -92,15 +90,12 @@ impl ToolBackend for Counter {
         data: &mut PipelineData,
         id: ToolId,
         _input: Shape,
-        derived: &ImageAnnotations,
+        derived: Option<&AnnotationRecords>,
     ) {
-        let Some(detections) = derived.detections.as_deref() else {
-            return;
-        };
-        data.annotations.push(AnnotationLayer::new(
-            id,
-            AnnotationRecords::Counts(detections.clone()),
-        ));
+        if let Some(records) = derived {
+            data.annotations
+                .push(AnnotationLayer::new(id, records.clone()));
+        }
     }
 
     /// Accept tool input without modifying this automatic stage.

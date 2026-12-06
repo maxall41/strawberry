@@ -7,7 +7,7 @@ use lutz::{Pixel, lutz};
 use strawberry_types::{
     BackendToolType, ImageCollection, ObjectSizeFilterMessage, ObjectSizeFilterMode,
     ObjectSizeFilterState, PipelineObjectMessage, PlaneProgressExt, ReportPlaneProgress,
-    ToolBackend, ToolInput, ToolState,
+    StageOutput, ToolBackend, ToolInput, ToolState,
 };
 
 use crate::{
@@ -39,9 +39,9 @@ impl ToolBackend for ObjectSizeFilter {
     /// Filter connected image objects using the configured size range.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         for image in images.planes_mut().report_progress(report_planes) {
             let mut output = None;
             for pixels in lutz::<_, Vec<Pixel>>(BinaryImageWrapper::new(image, 128)) {
@@ -63,7 +63,7 @@ impl ToolBackend for ObjectSizeFilter {
                 *image = Arc::new(output);
             }
         }
-        Ok(())
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

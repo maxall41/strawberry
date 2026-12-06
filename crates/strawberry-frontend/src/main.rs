@@ -659,14 +659,15 @@ impl PrimaryViewer {
     fn show_output(&mut self, frame: OutputFrame, window: &mut Window, cx: &mut Context<Self>) {
         // Within one load the hyperstack bar leads and frames follow it, so a frame still in
         // flight cannot pull a slider back to an earlier image.
-        if self.load_generation != Some(frame.load_generation) || self.shape != frame.shape {
+        if self.load_generation != Some(frame.load_generation) || self.shape != frame.geometry.shape
+        {
             self.load_generation = Some(frame.load_generation);
-            self.set_hyperstack_view(frame.coordinates, frame.shape, cx);
+            self.set_hyperstack_view(frame.coordinates, frame.geometry.shape, cx);
         }
         self.output_is_current = frame.is_current;
         let target = CanvasTarget {
             load_generation: frame.load_generation,
-            grid: frame.grid,
+            grid: frame.geometry.grid,
             coordinates: frame.coordinates,
             process_revision: frame.process_revision,
             annotation_input_revision: frame.annotation_input_revision,

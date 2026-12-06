@@ -13,7 +13,7 @@ use strawberry_processing::{
 use async_trait::async_trait;
 use strawberry_types::{
     BackendToolType, ImageCollection, MorphologyMessage, MorphologyState, PipelineObjectMessage,
-    PlaneProgressExt, ReportPlaneProgress, ToolBackend, ToolInput, ToolState,
+    PlaneProgressExt, ReportPlaneProgress, StageOutput, ToolBackend, ToolInput, ToolState,
 };
 
 pub struct Morphology {
@@ -40,9 +40,9 @@ impl ToolBackend for Morphology {
     /// Apply the selected morphological operation to every input plane.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<StageOutput> {
         for image in images.planes_mut().report_progress(report_planes) {
             *image = Arc::new(
                 self.processor
@@ -50,7 +50,7 @@ impl ToolBackend for Morphology {
                     .await?,
             );
         }
-        Ok(())
+        Ok(StageOutput::new(images))
     }
 
     /// Apply tool commands and canvas input to this instance.

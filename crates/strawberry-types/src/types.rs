@@ -1,7 +1,10 @@
 use core::fmt;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use crate::{ChannelCaching, ChannelHandling, ToolChannels};
+use super::{
+    AnnotationGrid, AnnotationRecords, ChannelCaching, ChannelHandling, ImageCollection, Position,
+    Shape, ToolChannels,
+};
 
 /// Coalesces processing requests at the earliest requested tool index.
 #[derive(Default)]
@@ -154,9 +157,51 @@ pub enum ExportScope {
 
 #[derive(Debug, Clone)]
 pub enum ToolInput {
-    Message(crate::PipelineObjectMessage),
+    Message(super::PipelineObjectMessage),
     HandleClick(u64, u64),
     InteractionStart(u64, u64),
     InteractionMove(u64, u64),
     InteractionEnd,
+}
+
+/// Output produced and cached by a single pipeline stage run.
+#[derive(Clone)]
+pub struct StageOutput {
+    pub images: ImageCollection,
+    pub derived: Option<Arc<AnnotationRecords>>,
+}
+
+impl StageOutput {
+    /// Wrap processed images with no derived annotation records.
+    #[must_use]
+    pub const fn new(images: ImageCollection) -> Self {
+        Self {
+            images,
+            derived: None,
+        }
+    }
+
+    /// Wrap processed images together with image-derived annotation records.
+    #[must_use]
+    pub fn with_annotations(images: ImageCollection, records: AnnotationRecords) -> Self {
+        Self {
+            images,
+            derived: Some(Arc::new(records)),
+        }
+    }
+}
+
+/// Grid coordinate space and stack shape shared by a stage input or output frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InputGeometry {
+    pub grid: AnnotationGrid,
+    pub shape: Shape,
+}
+
+impl InputGeometry {
+    /// Return whether this geometry's stack contains the given position.
+    #[must_use]
+    pub const fn contains_position(self, position: Position) -> bool {
+        self.shape.contains_position(position)
+    }
 }

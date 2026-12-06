@@ -10,7 +10,7 @@ use super::{AnnotationContext, AnnotationEditor, has_drafts, has_records};
 
 impl AnnotationEditor {
     /// Build a coherent panel and overlay snapshot for the displayed plane.
-    pub(crate) fn snapshot(&self, context: &AnnotationContext<'_>) -> AnnotationSnapshot {
+    pub(crate) fn snapshot(&self, context: &AnnotationContext) -> AnnotationSnapshot {
         let grid = context.target.grid;
         let layers: Vec<_> = self
             .layers
@@ -66,7 +66,7 @@ impl AnnotationEditor {
     fn get_details(
         &self,
         target: AnnotationLayerTarget,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Option<AnnotationDetails> {
         let (_, records) = self.get_records(target, context).ok()?;
         let position = context.position();
@@ -105,7 +105,7 @@ impl AnnotationEditor {
     /// Render visible layers, then draw review and gesture highlights above them.
     fn render_overlays(
         &self,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
         layers: &[AnnotationLayerSummary],
         selected: Option<AnnotationLayerTarget>,
     ) -> Vec<OverlayElement> {

@@ -6,8 +6,9 @@ use std::{
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    Coordinates, CountData, ImageCollection, PerPosition, Position, PositionTraces, ToolId,
+use super::{
+    Coordinates, CountData, ImageCollection, InputGeometry, PerPosition, Position, PositionTraces,
+    ToolId,
     overlay::OverlayElement,
 };
 
@@ -95,6 +96,24 @@ pub struct PipelineData {
 }
 
 impl PipelineData {
+    /// Create pipeline data carrying `images` on the default native grid with no annotations.
+    #[must_use]
+    pub fn from_images(images: ImageCollection) -> Self {
+        Self {
+            images,
+            ..Self::default()
+        }
+    }
+
+    /// Return the grid coordinate space and stack shape of the current images.
+    #[must_use]
+    pub fn get_geometry(&self) -> InputGeometry {
+        InputGeometry {
+            grid: self.grid,
+            shape: self.images.get_shape(),
+        }
+    }
+
     /// Apply one position mapping to every incoming layer, preserving record order.
     pub fn map_annotations(&mut self, map: impl Fn(Position) -> Position) {
         for layer in &mut self.annotations {
@@ -147,30 +166,6 @@ impl PipelineData {
         }
         Ok(())
     }
-}
-
-/// Work cached with an image run. Derived counts are available even for an empty measurement.
-#[derive(Clone)]
-pub struct StageImages {
-    pub images: ImageCollection,
-    pub derived: ImageAnnotations,
-}
-
-impl StageImages {
-    /// Wrap images with no image-derived annotation result.
-    #[must_use]
-    pub const fn new(images: ImageCollection) -> Self {
-        Self {
-            images,
-            derived: ImageAnnotations { detections: None },
-        }
-    }
-}
-
-/// Annotations generated from the pixels of a single image-cache run.
-#[derive(Clone, Default)]
-pub struct ImageAnnotations {
-    pub detections: Option<Arc<CountAnnotations>>,
 }
 
 /// A load-local identity for an editable annotation layer.

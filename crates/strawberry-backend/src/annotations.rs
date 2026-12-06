@@ -10,22 +10,22 @@ use strawberry_types::{
     AnnotationCommand, AnnotationGrid, AnnotationLayer, AnnotationLayerId, AnnotationLayerKey,
     AnnotationLayerKind, AnnotationLayerTarget, AnnotationLoadConfirmation, AnnotationRecords,
     CanvasTarget, CountAnnotations, DraftResolution, ImageCollection, ManualAnnotationTool,
-    ManualLayerId, PerPosition, Position, PositionTraces, ToolId,
+    ManualLayerId, PerPosition, Position, PositionTraces, ToolId, ToolInput,
 };
 
 mod editor;
 mod file;
 mod presentation;
 
-pub struct AnnotationContext<'a> {
+pub struct AnnotationContext {
     pub(super) target: CanvasTarget,
-    pub(super) images: &'a ImageCollection,
-    pub(super) generated: &'a [AnnotationLayer],
-    pub(super) labels: &'a [(ToolId, String)],
+    pub(super) images: ImageCollection,
+    pub(super) generated: Vec<AnnotationLayer>,
+    pub(super) labels: Vec<(ToolId, String)>,
     pub(super) is_current: bool,
 }
 
-impl AnnotationContext<'_> {
+impl AnnotationContext {
     /// Find a generated layer in the displayed pipeline result.
     fn get_generated(&self, id: AnnotationLayerId) -> Result<&AnnotationLayer> {
         self.generated
@@ -142,11 +142,26 @@ impl AnnotationEditor {
             })
     }
 
+    /// Apply one canvas click or drag event to the active manual annotation mode.
+    pub(super) fn handle_canvas_input(
+        &mut self,
+        input: &ToolInput,
+        context: &AnnotationContext,
+    ) -> Result<()> {
+        match *input {
+            ToolInput::HandleClick(x, y) => self.click(context, x, y),
+            ToolInput::InteractionStart(x, y) => self.start_gesture(context, x, y),
+            ToolInput::InteractionMove(x, y) => self.move_gesture(context, x, y),
+            ToolInput::InteractionEnd => self.end_gesture(context),
+            ToolInput::Message(_) => Ok(()),
+        }
+    }
+
     /// Apply one panel command and optionally return a pixel to center for review.
     pub(super) fn handle(
         &mut self,
         command: AnnotationCommand,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<Option<(u64, u64)>> {
         match command {
             AnnotationCommand::SetMode(mode) => self.set_mode(mode, context.target.grid),
@@ -200,7 +215,7 @@ impl AnnotationEditor {
     fn select_layer(
         &mut self,
         key: AnnotationLayerKey,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<()> {
         let grid = context.target.grid;
         let compatible = match key {
@@ -386,7 +401,7 @@ impl AnnotationEditor {
     fn get_records<'a>(
         &'a self,
         target: AnnotationLayerTarget,
-        context: &'a AnnotationContext<'_>,
+        context: &'a AnnotationContext,
     ) -> Result<(&'a str, &'a AnnotationRecords)> {
         match target.layer {
             AnnotationLayerKey::Manual(id) => {
@@ -414,7 +429,7 @@ impl AnnotationEditor {
     fn toggle_visible(
         &mut self,
         key: AnnotationLayerKey,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<()> {
         match key {
             AnnotationLayerKey::Manual(id) => {
@@ -444,7 +459,7 @@ impl AnnotationEditor {
     fn convert_to_manual(
         &mut self,
         target: AnnotationLayerTarget,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<()> {
         let AnnotationLayerKey::Generated(source) = target.layer else {
             anyhow::bail!("Select a generated layer to convert");
@@ -467,9 +482,9 @@ impl AnnotationEditor {
         &mut self,
         path: &Path,
         kind: AnnotationLayerKind,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<()> {
-        let imported = file::load_layer(path, context.target.grid, context.images)?;
+        let imported = file::load_layer(path, context.target.grid, &context.images)?;
         ensure!(
             imported.records.kind() == kind,
             "This file contains another annotation kind"
@@ -485,7 +500,7 @@ impl AnnotationEditor {
         target: AnnotationLayerTarget,
         path: &Path,
         drafts: DraftResolution,
-        context: &AnnotationContext<'_>,
+        context: &AnnotationContext,
     ) -> Result<()> {
         if matches!(target.layer, AnnotationLayerKey::Generated(_)) {
             ensure!(
@@ -511,11 +526,11 @@ impl AnnotationEditor {
                 }
             }
             let records = AnnotationRecords::Traces(resolved);
-            file::save_layer(path, name, context.target.grid, context.images, &records)?;
+            file::save_layer(path, name, context.target.grid, &context.images, &records)?;
             self.get_manual_mut(id)?.records = records;
             self.mark_changed(id)?;
         } else {
-            file::save_layer(path, name, context.target.grid, context.images, source)?;
+            file::save_layer(path, name, context.target.grid, &context.images, source)?;
         }
         Ok(())
     }

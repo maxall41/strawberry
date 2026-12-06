@@ -70,9 +70,6 @@ impl LoadedEntry {
             "GrayscaleState" => BackendToolType::Grayscale,
             "LocalMaximaState" => BackendToolType::LocalMaxima,
             "MorphologyState" => BackendToolType::Morphology,
-            "CounterState" | "NerveTracerState" => {
-                anyhow::bail!("This pipeline contains an unsupported legacy annotation tool: {tag}")
-            }
             "ObjectSizeFilterState" => BackendToolType::ObjectSizeFilter,
             "RollingBallState" => BackendToolType::RollingBall,
             "SobelState" => BackendToolType::Sobel,

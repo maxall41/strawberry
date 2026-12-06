@@ -6,10 +6,11 @@ use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, Inference
 use strawberry_processing::threshold::AutoThresholdMethod;
 
 use super::{
-    AnnotationGrid, AnnotationKind, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
+    AnnotationKind, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
     AnnotationLoadConfirmation, AnnotationSnapshot, BackendToolType, BrushRadius, CanvasTarget,
-    ClassId, Coordinates, DatasetImportMode, ExportScope, ImageArrangement, ManualAnnotationTool,
-    ObjectSizeFilterMode, RgbColor, SegmentationOutputMode, Shape, StrokeId, ToolState,
+    ClassId, Coordinates, DatasetImportMode, ExportScope, ImageArrangement, InputGeometry,
+    ManualAnnotationTool, ObjectSizeFilterMode, RgbColor, SegmentationOutputMode, StrokeId,
+    ToolState,
 };
 
 /// The displayed output plane.
@@ -17,9 +18,8 @@ use super::{
 pub struct OutputFrame {
     pub load_generation: u64,
     pub coordinates: Coordinates,
-    pub shape: Shape,
+    pub geometry: InputGeometry,
     pub image: Arc<RgbaImage>,
-    pub grid: AnnotationGrid,
     pub process_revision: u64,
     pub annotation_input_revision: u64,
     pub annotations: Arc<AnnotationSnapshot>,
@@ -178,6 +178,18 @@ pub enum AnnotationCommand {
         path: PathBuf,
         kind: AnnotationLayerKind,
     },
+}
+
+impl AnnotationCommand {
+    /// Return the confirmation message shown after a file operation succeeds.
+    #[must_use]
+    pub const fn get_success_message(&self) -> Option<&'static str> {
+        match self {
+            Self::Save { .. } => Some("Annotations saved"),
+            Self::Load { .. } => Some("Annotations loaded"),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

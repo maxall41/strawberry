@@ -1,9 +1,9 @@
 use async_trait::async_trait;
 use std::collections::HashMap;
 
-use crate::{
-    BackendToolType, CacheSlot, ChannelSet, ImageAnnotations, ImageCollection, PersistedState,
-    PipelineData, PipelineObjectMessage, PlaneProgress, Position, Shape, StageImages, ToolId,
+use super::{
+    AnnotationRecords, BackendToolType, CacheSlot, ChannelSet, ImageCollection, PersistedState,
+    PipelineData, PipelineObjectMessage, PlaneProgress, Position, Shape, StageOutput, ToolId,
     ToolInput, ToolState, overlay::ToolOverlay,
 };
 
@@ -54,31 +54,17 @@ impl<I: Iterator> Iterator for PlaneProgressIter<I> {
 /// Trait for image processing tools (backend)
 #[async_trait]
 pub trait ToolBackend: Send + Sync {
-    /// Process the images of the collection in place. Stages that work plane by plane report
-    /// one completed plane per output plane. For tools that take a channel selection, the
-    /// collection may hold only the selected channels.
+    /// Process the images of the collection and return the stage's cacheable output. Stages that
+    /// work plane by plane report one completed plane per output plane. For tools that take a
+    /// channel selection, the collection may hold only the selected channels.
     /// # Errors
     /// Returns an error if processing fails.
     async fn process(
         &mut self,
-        _images: &mut ImageCollection,
-        _report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Process and return cacheable image work, including any image-derived annotations.
-    ///
-    /// # Errors
-    /// Returns an error if image processing fails.
-    async fn process_stage_images(
-        &mut self,
         images: ImageCollection,
-        report: ReportPlaneProgress,
-    ) -> anyhow::Result<StageImages> {
-        let mut result = StageImages::new(images);
-        self.process(&mut result.images, report).await?;
-        Ok(result)
+        _report_planes: ReportPlaneProgress,
+    ) -> anyhow::Result<StageOutput> {
+        Ok(StageOutput::new(images))
     }
 
     /// Contribute or transform annotation layers after resolving this stage's image work.
@@ -87,7 +73,7 @@ pub trait ToolBackend: Send + Sync {
         _data: &mut PipelineData,
         _id: ToolId,
         _input: Shape,
-        _annotations: &ImageAnnotations,
+        _derived: Option<&AnnotationRecords>,
     ) {
     }
 
@@ -208,7 +194,7 @@ pub trait ToolBackend: Send + Sync {
         &self,
         _slot: CacheSlot,
         _input: &ImageCollection,
-    ) -> Option<StageImages> {
+    ) -> Option<StageOutput> {
         None
     }
 
@@ -220,7 +206,7 @@ pub trait ToolBackend: Send + Sync {
         &mut self,
         _slot: CacheSlot,
         _input: &ImageCollection,
-        _output: StageImages,
+        _output: StageOutput,
     ) {
     }
 

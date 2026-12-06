@@ -28,7 +28,8 @@ use strawberry_types::{
     BackendToolType, BgraColor, CLASS_PALETTE, ClassId, DatasetImportMode, DatasetOperation,
     FrontendMessage, ImageCollection, MAX_CLASSES, PipelineObjectMessage, PlaneProgress, Position,
     ReportPlaneProgress, RgbaColor, SampleId, SegmentationClass, SegmentationClasses,
-    SegmentationOutputMode, Shape, StrokeId, ToolAssets, ToolBackend, ToolInput, ToolState,
+    SegmentationOutputMode, Shape, StageOutput, StrokeId, ToolAssets, ToolBackend, ToolInput,
+    ToolState,
     overlay::{CircleStyle, OverlayElement, ToolOverlay},
 };
 use tokio::task::spawn_blocking;
@@ -1414,14 +1415,14 @@ impl ToolBackend for AutomaticSegmentation {
     /// Preview the selected position while training or report progress while segmenting all positions.
     async fn process(
         &mut self,
-        images: &mut ImageCollection,
+        mut images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> Result<()> {
+    ) -> Result<StageOutput> {
         self.state.channel_count = images.get_shape().c;
         if self.state.selected_channel >= self.state.channel_count {
             self.state.selected_channel = 0;
         }
-        self.cache.remember_input(images);
+        self.cache.remember_input(&images);
         // Prune before any early return so predictions for replaced inputs never keep their
         // images alive.
         let channel = self.state.selected_channel;
@@ -1435,10 +1436,10 @@ impl ToolBackend for AutomaticSegmentation {
             // Training leaves the images unchanged; the preview is predicted in the background.
             self.refresh_prediction_overlay();
             self.overlays_dirty = true;
-            return Ok(());
+            return Ok(StageOutput::new(images));
         }
         let Some(model) = self.model.clone() else {
-            return Ok(());
+            return Ok(StageOutput::new(images));
         };
         self.cache_predictions(images.get_channel_planes(channel), &model, report_planes)
             .await?;
@@ -1450,7 +1451,7 @@ impl ToolBackend for AutomaticSegmentation {
                 .clone();
             *slot = Arc::new(self.render_prediction(&output)?);
         }
-        Ok(())
+        Ok(StageOutput::new(images))
     }
     /// Resume the training preview if the cached output is restored after a bypass.
     fn refresh_after_cache_hit(&mut self) {
