@@ -40,6 +40,31 @@ impl Icon {
         Self::new(asset_path(name))
     }
 
+    /// Create the ordinary canvas pointer icon.
+    pub fn cursor() -> Self {
+        Self::from_asset("cursor.svg")
+    }
+
+    /// Create the count placement icon.
+    pub fn place_count() -> Self {
+        Self::from_asset("map-pin.svg")
+    }
+
+    /// Create the single-count deletion icon.
+    pub fn delete_count() -> Self {
+        Self::from_asset("eraser.svg")
+    }
+
+    /// Create the lasso count deletion icon.
+    pub fn lasso_counts() -> Self {
+        Self::from_asset("lasso.svg")
+    }
+
+    /// Create the nerve tracing icon.
+    pub fn trace_nerve() -> Self {
+        Self::from_asset("path.svg")
+    }
+
     /// Create the visible-state eye icon.
     pub fn eye_open() -> Self {
         Self::from_asset("eye_open.svg")

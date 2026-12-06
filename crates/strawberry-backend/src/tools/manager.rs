@@ -1,7 +1,7 @@
 use super::{
     Compositor, Contrast, Counter, Decomposer, DifferenceOfGaussians, GaussianBlur, Grayscale,
     LocalMaxima, Morphology, ObjectSizeFilter, RollingBall, Sobel, Threshold, Watershed,
-    automatic_segmentation::AutomaticSegmentation, base::ToolEvents, nervetracer::NerveTracer,
+    automatic_segmentation::AutomaticSegmentation, base::ToolEvents,
 };
 use crate::utils::pipeline_io::{self, SavedTool};
 use anyhow::{Context as _, anyhow, ensure};
@@ -9,9 +9,9 @@ use indexmap::IndexMap;
 use std::{mem, path::Path, sync::Arc};
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
-    AnnotationExports, BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection,
-    ChannelSet, PendingProcessing, PipelineState, Position, ToolBackend, ToolChannels, ToolId,
-    ToolState, ToolSummary, get_tool_instance_labels,
+    BackendToolType, ChannelCaching, ChannelHandling, ChannelSelection, ChannelSet,
+    PendingProcessing, PipelineState, Position, ToolBackend, ToolChannels, ToolId, ToolState,
+    ToolSummary, get_tool_instance_labels,
 };
 use tokio::sync::watch;
 
@@ -216,7 +216,6 @@ impl ToolManager {
             BackendToolType::Grayscale => Box::new(Grayscale::new(events, gpu).await?),
             BackendToolType::LocalMaxima => Box::new(LocalMaxima::new(events, gpu).await?),
             BackendToolType::Morphology => Box::new(Morphology::new(events, gpu).await?),
-            BackendToolType::NerveTracer => Box::new(NerveTracer::new(events)),
             BackendToolType::ObjectSizeFilter => Box::new(ObjectSizeFilter::new(events)),
             BackendToolType::RollingBall => Box::new(RollingBall::new(events, gpu).await?),
             BackendToolType::Sobel => Box::new(Sobel::new(events, gpu).await?),
@@ -349,7 +348,7 @@ impl ToolManager {
         self.processing_order = current.into_iter().map(|(_, id)| id).collect();
     }
     /// Publish changed tool snapshots and pipeline summaries to subscribers.
-    pub fn publish(&mut self, annotation_exports: AnnotationExports) -> bool {
+    pub fn publish(&mut self) -> bool {
         let mut changed = false;
         for tool in self.tools.values_mut() {
             let state = tool.get_state();
@@ -363,7 +362,6 @@ impl ToolManager {
             });
         }
         let state = PipelineState {
-            annotation_exports,
             selected_tool: self.selected_tool,
             tools: self
                 .tools

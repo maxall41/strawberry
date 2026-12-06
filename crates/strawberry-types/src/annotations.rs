@@ -4,20 +4,23 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    Coordinates, CountData, CounterMode, ImageCollection, PerPosition, Position, PositionCounts,
-    PositionTraces, Shape, ToolId,
+    Coordinates, CountData, ImageCollection, PerPosition, Position, PositionTraces, ToolId,
+    overlay::OverlayElement,
 };
 
-/// The coordinate grid within one loaded collection.
-#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
+/// The coordinate grid within one loaded collection. This changes during, for instance, z-projection.
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AnnotationGrid {
     #[default]
     Native,
 }
 
-#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum AnnotationLayerKind {
     Counts,
     Traces,
@@ -31,12 +34,9 @@ pub struct AnnotationLayerId {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CountAnnotations {
-    pub counts: PerPosition<PositionCounts>,
-    pub mode: CounterMode,
+    pub counts: PerPosition<HashMap<u16, Vec<CountData>>>,
     pub names: HashMap<u16, String>,
     pub visibility: HashMap<u16, bool>,
-    pub measured: bool,
-    pub active_type: Option<u16>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +47,8 @@ pub enum AnnotationRecords {
 
 impl AnnotationRecords {
     /// Return the kind of data carried by this layer.
-    const fn kind(&self) -> AnnotationLayerKind {
+    #[must_use]
+    pub const fn kind(&self) -> AnnotationLayerKind {
         match self {
             Self::Counts(_) => AnnotationLayerKind::Counts,
             Self::Traces(_) => AnnotationLayerKind::Traces,
@@ -55,23 +56,21 @@ impl AnnotationRecords {
     }
 }
 
-/// Records contributed by one producer, with their correspondence to its editable input.
+/// Annotation records contributed by one pipeline stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnotationLayer {
     pub id: AnnotationLayerId,
     records: Arc<AnnotationRecords>,
-    transformed: bool,
 }
 
 impl AnnotationLayer {
-    /// Create a directly editable layer from a producer's records.
+    /// Create a generated layer from a producer's records.
     #[must_use]
     pub fn new(producer: ToolId, records: AnnotationRecords) -> Self {
         let kind = records.kind();
         Self {
             id: AnnotationLayerId { producer, kind },
             records: Arc::new(records),
-            transformed: false,
         }
     }
 
@@ -81,38 +80,9 @@ impl AnnotationLayer {
         &self.records
     }
 
-    /// Return whether the layer still corresponds directly to the producer's records.
-    #[must_use]
-    pub const fn is_direct(&self) -> bool {
-        !self.transformed
-    }
-
-    /// Edit a downstream copy and mark its record correspondence as transformed.
+    /// Apply a downstream change to a copy of the incoming records.
     pub fn transform(&mut self, change: impl FnOnce(&mut AnnotationRecords)) {
-        self.transformed = true;
         change(Arc::make_mut(&mut self.records));
-    }
-
-    /// Return whether the selected tile has an XML export for this layer.
-    #[must_use]
-    pub fn can_export(&self, tile: Position) -> bool {
-        match self.get_records() {
-            AnnotationRecords::Counts(counts) => match counts.mode {
-                CounterMode::Auto => counts.measured,
-                CounterMode::Manual => counts.counts.iter().any(|(p, values)| {
-                    p.shares_tile_with(tile)
-                        && values.manual.values().any(|counts| !counts.is_empty())
-                }),
-            },
-            AnnotationRecords::Traces(traces) => traces.iter().any(|(p, values)| {
-                p.shares_tile_with(tile)
-                    && values
-                        .paths
-                        .iter()
-                        .flatten()
-                        .any(|segment| !segment.is_empty())
-            }),
-        }
     }
 }
 
@@ -131,13 +101,8 @@ impl PipelineData {
             layer.transform(|records| match records {
                 AnnotationRecords::Counts(counts) => {
                     counts.counts = counts.counts.map_positions(&map, |merged, slice| {
-                        merged.auto.extend_from_slice(&slice.auto);
-                        for (&kind, counts) in &slice.manual {
-                            merged
-                                .manual
-                                .entry(kind)
-                                .or_default()
-                                .extend_from_slice(counts);
+                        for (&kind, counts) in slice {
+                            merged.entry(kind).or_default().extend_from_slice(counts);
                         }
                     });
                 }
@@ -205,31 +170,45 @@ impl StageImages {
 /// Annotations generated from the pixels of a single image-cache run.
 #[derive(Clone, Default)]
 pub struct ImageAnnotations {
-    pub detections: Option<Arc<HashMap<Position, Vec<CountData>>>>,
+    pub detections: Option<Arc<CountAnnotations>>,
 }
 
-/// Input geometry and final layer for an editor on a committed result.
-pub struct AnnotationView<'a> {
-    pub input_grid: AnnotationGrid,
-    pub input_shape: Shape,
-    pub output_grid: AnnotationGrid,
-    pub enabled: bool,
-    pub layer: Option<&'a AnnotationLayer>,
-    pub process_revision: u64,
+/// A load-local identity for an editable annotation layer.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub struct ManualLayerId(pub u64);
+
+/// The owner of an annotation layer displayed in the workspace.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+pub enum AnnotationLayerKey {
+    Manual(ManualLayerId),
+    Generated(AnnotationLayerId),
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct AnnotationSelection {
-    pub revision: u64,
-    pub position: Position,
-}
-
-/// The visible list entry targeted by a Counter review command.
+/// The layer and revision referenced by a panel command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CountReviewTarget {
-    pub selection: AnnotationSelection,
-    pub count_type: u16,
-    pub index: usize,
+pub struct AnnotationLayerTarget {
+    pub layer: AnnotationLayerKey,
+    pub revision: u64,
+}
+
+/// The manual tool that currently receives canvas input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ManualAnnotationTool {
+    PlaceCount,
+    DeleteCount,
+    LassoCounts,
+    TraceNerve,
+}
+
+impl ManualAnnotationTool {
+    /// Return the kind of annotation layer this tool edits.
+    #[must_use]
+    pub const fn kind(self) -> AnnotationLayerKind {
+        match self {
+            Self::PlaceCount | Self::DeleteCount | Self::LassoCounts => AnnotationLayerKind::Counts,
+            Self::TraceNerve => AnnotationLayerKind::Traces,
+        }
+    }
 }
 
 /// The plane the foreground viewer was displaying when it captured a gesture.
@@ -238,13 +217,53 @@ pub struct CanvasTarget {
     pub load_generation: u64,
     pub grid: AnnotationGrid,
     pub coordinates: Coordinates,
+    pub process_revision: u64,
+    pub annotation_input_revision: u64,
 }
 
-/// Lightweight export choices for the displayed tile.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct AnnotationExports {
+/// Identifies the manual records the user agreed to discard on image replacement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnnotationLoadConfirmation {
     pub load_generation: u64,
-    pub tile: Position,
-    pub is_current: bool,
-    pub layers: Vec<AnnotationLayerId>,
+    pub revision: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct AnnotationLayerSummary {
+    pub target: AnnotationLayerTarget,
+    pub name: String,
+    pub kind: AnnotationLayerKind,
+    pub visible: bool,
+    pub has_records: bool,
+    pub has_drafts: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CountTypeSummary {
+    pub id: u16,
+    pub name: String,
+    pub visible: bool,
+}
+
+/// Records and editing state for the selected layer on the displayed plane.
+#[derive(Clone, Debug)]
+pub enum AnnotationDetails {
+    Counts {
+        types: Vec<CountTypeSummary>,
+        active_type: Option<u16>,
+        counts: HashMap<u16, Vec<CountData>>,
+        review_index: Option<usize>,
+    },
+    Traces(PositionTraces),
+}
+
+/// Annotation data displayed alongside the current frame.
+#[derive(Clone, Debug, Default)]
+pub struct AnnotationSnapshot {
+    pub layers: Vec<AnnotationLayerSummary>,
+    pub selected: Option<AnnotationLayerTarget>,
+    pub details: Option<AnnotationDetails>,
+    pub mode: Option<ManualAnnotationTool>,
+    pub load_confirmation: Option<AnnotationLoadConfirmation>,
+    pub overlays: Vec<OverlayElement>,
 }

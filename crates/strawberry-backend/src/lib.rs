@@ -10,6 +10,7 @@ use std::{
 };
 
 use image::{ImageReader, RgbaImage};
+use num_traits::ToPrimitive;
 use tokio::sync::{broadcast, mpsc, watch};
 
 use anyhow::{Context as _, anyhow, ensure};
@@ -19,21 +20,22 @@ use strawberry_processing::{
 
 // Import all types from strawberry-types
 use strawberry_types::{
-    AnnotationExports, AnnotationGrid, AnnotationLayerId, AnnotationView, CanvasTarget,
-    CommandSender, Coordinates, Dimension, ExportScope, FrontendMessage, ImageAnnotations,
-    ImageArrangement, ImageCollection, OutputFrame, PendingProcessing, PipelineCommand,
-    PipelineData, PipelineProgress, Position, Shape, StageImages, ToolId, ToolInput,
+    AnnotationCommand, AnnotationGrid, AnnotationLayerKey, AnnotationLoadConfirmation,
+    AutomaticSegmentationMessage, BackendToolType, CanvasTarget, CommandSender, Coordinates,
+    Dimension, ExportScope, FrontendMessage, ImageArrangement, ImageCollection,
+    ManualAnnotationTool, OutputFrame, PendingProcessing, PipelineCommand, PipelineData,
+    PipelineObjectMessage, PipelineProgress, Shape, StageImages, ToolId, ToolInput,
     describe_lost_channels, overlay,
 };
 
+use annotations::{AnnotationContext, AnnotationEditor};
 use stage::{CacheLookup, PassProgress};
 use tools::{ToolManager, manager::ToolInstance};
 use utils::file_io::ImageArchiveWriter;
 
 mod annotations;
-pub mod counter;
+mod counter;
 pub mod hyperstack;
-pub mod nervetracer;
 mod segmentation;
 mod stage;
 pub mod tools;
@@ -54,7 +56,11 @@ pub struct Pipeline {
     /// Input images to process
     input_images: ImageCollection,
     /// Captured owner of the current canvas gesture
-    gesture_owner: Option<ToolId>,
+    gesture_owner: Option<GestureOwner>,
+    /// Manual annotation layers and interaction state for this image load.
+    annotation_editor: AnnotationEditor,
+    /// Input geometry from each segmentation stage in the last successful pass.
+    segmentation_inputs: HashMap<ToolId, SegmentationInput>,
     /// Whether overlays are currently dirty and need to be resent to the client.
     overlays_dirty: bool,
     /// Whether the frontend was told a tool is computing an overlay in the background.
@@ -75,14 +81,20 @@ pub struct Pipeline {
     fallback_compositor: GpuCompositor,
 }
 
-struct StageGeometry {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GestureOwner {
+    Manual,
+    Segmentation(ToolId),
+}
+
+struct SegmentationInput {
     grid: AnnotationGrid,
     shape: Shape,
 }
 
 struct ProcessingPass {
     data: PipelineData,
-    authoring_inputs: HashMap<ToolId, StageGeometry>,
+    segmentation_inputs: HashMap<ToolId, SegmentationInput>,
 }
 
 impl ProcessingPass {
@@ -94,21 +106,18 @@ impl ProcessingPass {
         output: Option<StageImages>,
     ) -> anyhow::Result<()> {
         let input = self.data.images.get_shape();
-        self.authoring_inputs.insert(
-            id,
-            StageGeometry {
-                grid: self.data.grid,
-                shape: input,
-            },
-        );
-        let derived = if let Some(output) = output {
+        if output.is_some() && tool.iam() == BackendToolType::AutomaticSegmentation {
+            self.segmentation_inputs.insert(
+                id,
+                SegmentationInput {
+                    grid: self.data.grid,
+                    shape: input,
+                },
+            );
+        }
+        if let Some(output) = output {
             self.data.images = output.images;
-            output.derived
-        } else {
-            ImageAnnotations::default()
-        };
-        if tool.is_enabled() {
-            tool.process_annotations(&mut self.data, id, input, &derived);
+            tool.process_annotations(&mut self.data, id, input, &output.derived);
         }
         self.data.validate_annotations()
     }
@@ -139,6 +148,8 @@ impl Pipeline {
             load_generation: 0,
             input_images: ImageCollection::default(),
             gesture_owner: None,
+            annotation_editor: AnnotationEditor::default(),
+            segmentation_inputs: HashMap::new(),
             overlays_dirty: true,
             overlay_activity_shown: false,
             last_output: PipelineData::default(),
@@ -218,7 +229,7 @@ impl Pipeline {
                 images: self.input_images.clone(),
                 ..PipelineData::default()
             },
-            authoring_inputs: HashMap::new(),
+            segmentation_inputs: HashMap::new(),
         };
         let earliest = self.resume_from_cached_prefix(start_index, &mut pass)?;
         let total = self
@@ -279,35 +290,17 @@ impl Pipeline {
         Ok(())
     }
 
-    /// Commit a `ProcessingPass,` publishing the output frame, updating upstream tool annotation views, and moving to the next revision.
+    /// Publish the images and generated annotations of one successful pass.
     fn commit_pass(&mut self, pass: ProcessingPass) -> anyhow::Result<()> {
         let revision = self
             .process_revision
             .checked_add(1)
             .context("Output revision exhausted")?;
+        self.cancel_canvas_input();
         if self.last_output.grid != pass.data.grid {
-            self.gesture_owner = None;
-            for tool in self.tool_manager.tools.values_mut() {
-                tool.cancel_interaction();
-            }
+            self.annotation_editor.clear_mode();
         }
-        for (id, tool) in &mut self.tool_manager.tools {
-            if let Some(input) = pass.authoring_inputs.get(id) {
-                let enabled = tool.is_enabled();
-                tool.adopt_annotation_view(AnnotationView {
-                    input_grid: input.grid,
-                    input_shape: input.shape,
-                    output_grid: pass.data.grid,
-                    enabled,
-                    layer: pass
-                        .data
-                        .annotations
-                        .iter()
-                        .find(|layer| layer.id.producer == *id),
-                    process_revision: revision,
-                });
-            }
-        }
+        self.segmentation_inputs = pass.segmentation_inputs;
         self.last_output = pass.data;
         self.process_revision = revision;
         self.clamp_view();
@@ -329,8 +322,10 @@ impl Pipeline {
     /// Show the plane at `coordinates`; moving to another position directs per-position tool
     /// edits there and ends gestures begun on the previous position.
     fn set_view(&mut self, coordinates: Coordinates) {
+        if coordinates != self.view {
+            self.cancel_canvas_input();
+        }
         if coordinates.position() != self.view.position() {
-            self.gesture_owner = None;
             self.tool_manager.select_position(coordinates.position());
         }
         self.view = coordinates;
@@ -359,17 +354,15 @@ impl Pipeline {
             image: self.get_displayed_image()?,
             grid: self.last_output.grid,
             process_revision: self.process_revision,
-            annotation_overlays: annotations::render_layers(
-                &self.last_output.annotations,
-                self.view.position(),
-            ),
-            annotation_layers_for_export: self
-                .last_output
-                .annotations
-                .iter()
-                .filter(|layer| layer.can_export(self.view.position()))
-                .map(|layer| layer.id)
-                .collect(),
+            annotation_input_revision: self.annotation_editor.input_revision(),
+            annotations: Arc::new(self.annotation_editor.snapshot(&AnnotationContext {
+                target: self.canvas_target(),
+                images: &self.last_output.images,
+                generated: &self.last_output.annotations,
+                labels: &self.annotation_labels(),
+                is_current: self.output_is_current,
+            })),
+            segmentation_labeling: self.labeling_tool().is_some(),
             is_current: self.output_is_current,
         }));
         Ok(())
@@ -438,55 +431,6 @@ impl Pipeline {
             .collect()
     }
 
-    /// Export a final layer for the tile and load captured by the file dialog.
-    fn save_annotations(
-        &self,
-        layer: AnnotationLayerId,
-        tile: Position,
-        generation: u64,
-        path: &Path,
-    ) -> anyhow::Result<()> {
-        ensure!(
-            generation == self.load_generation,
-            "The image load changed while choosing the export destination"
-        );
-        ensure!(
-            self.output_is_current,
-            "No current annotation output to save"
-        );
-        let shape = self.last_output.images.get_shape();
-        ensure!(
-            tile.x < shape.x && tile.y < shape.y,
-            "The selected tile is no longer available"
-        );
-        let layer = self
-            .last_output
-            .annotations
-            .iter()
-            .find(|item| item.id == layer)
-            .filter(|item| item.can_export(tile))
-            .context("The selected annotation layer is no longer available for export")?;
-        annotations::export_layer(layer, shape, tile, path)
-    }
-
-    /// Publish watched settings and the annotation export choices on the displayed tile.
-    fn publish_tool_state(&mut self) -> bool {
-        let exports = self.output_frame_sender.borrow().as_ref().map_or_else(
-            AnnotationExports::default,
-            |frame| AnnotationExports {
-                load_generation: frame.load_generation,
-                tile: Position {
-                    x: frame.coordinates.x,
-                    y: frame.coordinates.y,
-                    ..Position::default()
-                },
-                is_current: self.output_is_current,
-                layers: frame.annotation_layers_for_export.clone(),
-            },
-        );
-        self.tool_manager.publish(exports)
-    }
-
     /// Convert from internal BGRA representation to external file format and write, per `ExportScope` reqs.
     async fn save_output(&mut self, file: &Path, scope: ExportScope) -> anyhow::Result<()> {
         ensure!(
@@ -525,13 +469,15 @@ impl Pipeline {
             std::iter::from_fn(|| self.command_receiver.try_recv().ok()).collect();
         let mut pending_processing_from = PendingProcessing::default();
         for cmd in commands {
+            let previous_labeling = self.labeling_tool();
             match cmd {
                 PipelineCommand::Load {
                     files,
                     arrangement,
+                    confirmed_annotations,
                     reply,
                 } => {
-                    let result = self.load_images(&files, &arrangement);
+                    let result = self.load_images(&files, &arrangement, confirmed_annotations);
                     if result.is_ok() {
                         pending_processing_from.request_processing(0);
                     } else {
@@ -546,7 +492,6 @@ impl Pipeline {
                         .await;
                     match &result {
                         Ok(id) => {
-                            self.gesture_owner = None;
                             if let Some(tool) = self.tool_manager.tools.get_mut(id)
                                 && !self.input_images.is_empty()
                             {
@@ -558,8 +503,8 @@ impl Pipeline {
                     let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                 }
                 PipelineCommand::RemoveTool(id) => {
-                    if self.gesture_owner == Some(id) {
-                        self.gesture_owner = None;
+                    if self.gesture_owner == Some(GestureOwner::Segmentation(id)) {
+                        self.cancel_canvas_input();
                     }
                     self.tool_manager.remove_tool(id);
                 }
@@ -568,13 +513,7 @@ impl Pipeline {
                         pending_processing_from.request_processing(index);
                     }
                 }
-                PipelineCommand::SelectTool(id) => {
-                    let previous = self.tool_manager.selected_tool;
-                    self.tool_manager.select(id);
-                    if previous != self.tool_manager.selected_tool {
-                        self.gesture_owner = None;
-                    }
-                }
+                PipelineCommand::SelectTool(id) => self.tool_manager.select(id),
                 PipelineCommand::ToggleToolChannel { id, channel } => {
                     match self.tool_manager.toggle_channel(id, channel) {
                         Ok(Some(index)) => pending_processing_from.request_processing(index),
@@ -590,33 +529,41 @@ impl Pipeline {
                         tool.set_enabled(enabled);
                         if !enabled {
                             tool.cancel_interaction();
-                            if self.gesture_owner == Some(id) {
+                            if self.gesture_owner == Some(GestureOwner::Segmentation(id)) {
                                 self.gesture_owner = None;
                             }
                         }
                     }
                 }
                 PipelineCommand::ToolMessage { id, message } => {
-                    if let Some(tool) = self.tool_manager.tools.get_mut(&id)
-                        && let Err(error) = tool.handle_message(message)
-                    {
-                        self.report_error("Tool command failed", &error);
-                    }
-                    if let Some(tool) = self.tool_manager.tools.get_mut(&id)
-                        && !tool.is_enabled()
-                    {
-                        tool.cancel_interaction();
-                        if self.gesture_owner == Some(id) {
-                            self.gesture_owner = None;
+                    let enter_labeling = matches!(
+                        message,
+                        PipelineObjectMessage::AutomaticSegmentationMessage(
+                            AutomaticSegmentationMessage::SetTraining(true)
+                        )
+                    );
+                    if let Some(tool) = self.tool_manager.tools.get_mut(&id) {
+                        match tool.handle_message(message) {
+                            Ok(()) if enter_labeling && tool.is_labeling() => {
+                                self.tool_manager.select(Some(id));
+                            }
+                            Ok(()) if !tool.is_enabled() => {
+                                tool.cancel_interaction();
+                                if self.gesture_owner == Some(GestureOwner::Segmentation(id)) {
+                                    self.gesture_owner = None;
+                                }
+                            }
+                            Err(error) => self.report_error("Tool command failed", &error),
+                            Ok(()) => {}
                         }
                     }
                 }
                 PipelineCommand::SubscribePipeline(reply) => {
-                    self.overlays_dirty |= self.publish_tool_state();
+                    self.overlays_dirty |= self.tool_manager.publish();
                     let _ = reply.send(self.tool_manager.subscribe_pipeline_state());
                 }
                 PipelineCommand::SubscribeTool { id, reply } => {
-                    self.overlays_dirty |= self.publish_tool_state();
+                    self.overlays_dirty |= self.tool_manager.publish();
                     let _ = reply.send(
                         self.tool_manager
                             .tools
@@ -634,7 +581,7 @@ impl Pipeline {
                         .load_pipeline(&path, cli, self.view.position())
                         .await;
                     if result.is_ok() {
-                        self.gesture_owner = None;
+                        self.cancel_canvas_input();
                         for tool in self.tool_manager.tools.values_mut() {
                             if !self.input_images.is_empty() {
                                 tool.replace_input(self.input_images.get_shape());
@@ -655,18 +602,25 @@ impl Pipeline {
                     }
                     let _ = reply.send(result.map_err(|e| format!("{e:#}")));
                 }
-                PipelineCommand::SaveAnnotations {
-                    layer,
-                    tile,
-                    load_generation,
-                    path,
+                PipelineCommand::Annotations {
+                    target,
+                    command,
                     reply,
                 } => {
-                    let result = match self.flush_processing(&mut pending_processing_from).await {
-                        Ok(()) => self.save_annotations(layer, tile, load_generation, &path),
-                        Err(error) => Err(error),
+                    let success = match command {
+                        AnnotationCommand::Save { .. } => Some("Annotations saved"),
+                        AnnotationCommand::Load { .. } => Some("Annotations loaded"),
+                        _ => None,
                     };
-                    self.complete_operation(reply, result, Some("Annotations saved"));
+                    let result = self
+                        .apply_annotation_command(target, command, &mut pending_processing_from)
+                        .await;
+                    if let Err(error) = &result {
+                        self.report_error("Annotation action failed", error);
+                    } else if let Some(success) = success {
+                        let _ = self.output_sender.send(FrontendMessage::success(success));
+                    }
+                    let _ = reply.send(result.map_err(|error| format!("{error:#}")));
                 }
                 PipelineCommand::SelectView {
                     coordinates,
@@ -680,36 +634,25 @@ impl Pipeline {
                 }
                 PipelineCommand::RequestOverlays => self.publish_overlays(),
                 PipelineCommand::InteractionStart(x, y, target) => {
-                    if self.matches_canvas(target) {
-                        self.gesture_owner = self.tool_manager.selected_tool;
-                        self.route_interaction_input(
-                            self.gesture_owner,
-                            ToolInput::InteractionStart(x, y),
-                        );
-                    }
+                    self.route_canvas_input(target, ToolInput::InteractionStart(x, y));
                 }
                 PipelineCommand::HandleClick(x, y, target) => {
-                    if self.matches_canvas(target) {
-                        self.route_interaction_input(
-                            self.tool_manager.selected_tool,
-                            ToolInput::HandleClick(x, y),
-                        );
-                    }
+                    self.route_canvas_input(target, ToolInput::HandleClick(x, y));
                 }
                 PipelineCommand::InteractionMove(x, y, target) => {
-                    if self.matches_canvas(target) {
-                        self.route_interaction_input(
-                            self.gesture_owner,
-                            ToolInput::InteractionMove(x, y),
-                        );
-                    }
+                    self.route_canvas_input(target, ToolInput::InteractionMove(x, y));
                 }
                 PipelineCommand::InteractionEnd(target) => {
-                    if self.matches_canvas(target) {
-                        self.route_interaction_input(self.gesture_owner, ToolInput::InteractionEnd);
-                        self.gesture_owner = None;
-                    }
+                    self.route_canvas_input(target, ToolInput::InteractionEnd);
                 }
+            }
+            let labeling = self.labeling_tool();
+            if labeling != previous_labeling {
+                self.cancel_canvas_input();
+                if labeling.is_some() {
+                    self.annotation_editor.clear_mode();
+                }
+                self.refresh_annotation_view();
             }
         }
         if let Err(error) = self.flush_processing(&mut pending_processing_from).await {
@@ -719,6 +662,7 @@ impl Pipeline {
         self.flag_stale_output_frame();
         Ok(())
     }
+
     /// Report a file operation result and send its command reply.
     fn complete_operation(
         &self,
@@ -736,13 +680,24 @@ impl Pipeline {
         }
         let _ = reply.send(result.map_err(|error| format!("{error:#}")));
     }
+
     /// Load images as BGRA planes in the requested arrangement, invalidating previous processing
     /// and clearing the displayed frame.
     fn load_images(
         &mut self,
         files: &[PathBuf],
         arrangement: &ImageArrangement,
+        confirmed_annotations: Option<AnnotationLoadConfirmation>,
     ) -> anyhow::Result<()> {
+        if let Some(confirmation) = self
+            .annotation_editor
+            .load_confirmation(self.load_generation)
+        {
+            ensure!(
+                confirmed_annotations == Some(confirmation),
+                "Confirm discarding the current annotations before opening a new image"
+            );
+        }
         ensure!(!files.is_empty(), "No input images provided");
         let _ = self
             .output_sender
@@ -776,6 +731,8 @@ impl Pipeline {
             tool.reset_input_channel_count();
         }
         self.gesture_owner = None;
+        self.annotation_editor = AnnotationEditor::default();
+        self.segmentation_inputs.clear();
         self.set_view(Coordinates::default());
         self.last_output = PipelineData::default();
         self.input_images = images;
@@ -786,6 +743,7 @@ impl Pipeline {
         self.output_frame_sender.send_replace(None);
         Ok(())
     }
+
     /// Show another plane and direct per-position tool edits to its position. After a failed
     /// run the plane comes from the last successful output, so edits stay on the plane shown.
     fn select_view(&mut self, coordinates: Coordinates) -> anyhow::Result<()> {
@@ -798,23 +756,188 @@ impl Pipeline {
         self.set_view(coordinates);
         self.publish_output_frame()
     }
-    /// Match a canvas gesture to the committed load, grid, and plane it came from.
-    fn matches_canvas(&self, target: CanvasTarget) -> bool {
-        target.load_generation == self.load_generation
-            && target.grid == self.last_output.grid
-            && target.coordinates == self.view
-            && !self.last_output.images.is_empty()
+
+    /// Identify the image and plane currently offered for canvas interaction.
+    const fn canvas_target(&self) -> CanvasTarget {
+        CanvasTarget {
+            load_generation: self.load_generation,
+            grid: self.last_output.grid,
+            coordinates: self.view,
+            process_revision: self.process_revision,
+            annotation_input_revision: self.annotation_editor.input_revision(),
+        }
     }
 
-    /// Route canvas input to the selected enabled tool.
-    fn route_interaction_input(&mut self, id: Option<ToolId>, input: ToolInput) {
-        if id != self.tool_manager.selected_tool {
+    /// Identify the selected segmentation stage when training owns the canvas.
+    fn labeling_tool(&self) -> Option<ToolId> {
+        self.tool_manager.selected_tool.filter(|id| {
+            self.tool_manager
+                .tools
+                .get(id)
+                .is_some_and(|tool| tool.is_labeling())
+        })
+    }
+
+    /// Cancel active gestures and drop any unpaired tracing click.
+    fn cancel_canvas_input(&mut self) {
+        if let Some(GestureOwner::Segmentation(id)) = self.gesture_owner.take()
+            && let Some(tool) = self.tool_manager.tools.get_mut(&id)
+        {
+            tool.cancel_interaction();
+        }
+        self.annotation_editor.cancel_input();
+    }
+
+    /// Look up the same instance names used in the Pipeline tab.
+    fn annotation_labels(&self) -> Vec<(ToolId, String)> {
+        self.tool_manager
+            .tools
+            .keys()
+            .copied()
+            .zip(self.tool_manager.get_tool_labels())
+            .collect()
+    }
+
+    /// Publish annotation changes with their existing image plane.
+    fn refresh_annotation_view(&self) {
+        if !self.last_output.images.is_empty()
+            && let Err(error) = self.publish_output_frame()
+        {
+            self.report_error("Annotation view failed", &error);
+        }
+    }
+
+    /// Apply one command to the annotation editor using the displayed image context.
+    fn edit_annotations(
+        &mut self,
+        apply: impl FnOnce(
+            &mut AnnotationEditor,
+            &AnnotationContext<'_>,
+        ) -> anyhow::Result<Option<(u64, u64)>>,
+    ) -> anyhow::Result<()> {
+        let previous_mode = self.annotation_editor.mode();
+        let target = self.canvas_target();
+        let labels = self.annotation_labels();
+        let point = apply(
+            &mut self.annotation_editor,
+            &AnnotationContext {
+                target,
+                images: &self.last_output.images,
+                generated: &self.last_output.annotations,
+                labels: &labels,
+                is_current: self.output_is_current,
+            },
+        )?;
+        if previous_mode != self.annotation_editor.mode()
+            && self.gesture_owner == Some(GestureOwner::Manual)
+        {
+            self.gesture_owner = None;
+        }
+        self.refresh_annotation_view();
+        if let Some((x, y)) = point
+            && let (Some(x), Some(y)) = (x.to_f32(), y.to_f32())
+        {
+            let _ = self
+                .output_sender
+                .send(FrontendMessage::SnapToPosition(x, y));
+        }
+        Ok(())
+    }
+
+    /// Check the captured layer context before editing or resolving a file operation.
+    async fn apply_annotation_command(
+        &mut self,
+        target: CanvasTarget,
+        command: AnnotationCommand,
+        pending: &mut PendingProcessing,
+    ) -> anyhow::Result<()> {
+        let is_file = matches!(
+            command,
+            AnnotationCommand::Load { .. } | AnnotationCommand::Save { .. }
+        );
+        let is_generated = match &command {
+            AnnotationCommand::ConvertToManual(_) => true,
+            AnnotationCommand::Save { target, .. } => {
+                matches!(target.layer, AnnotationLayerKey::Generated(_))
+            }
+            _ => false,
+        };
+        if is_generated {
+            self.flush_processing(pending).await?;
+        }
+        let current = self.canvas_target();
+        ensure!(
+            !self.last_output.images.is_empty()
+                && current.load_generation == target.load_generation
+                && current.grid == target.grid
+                && (is_file
+                    || (current.coordinates == target.coordinates
+                        && current.process_revision == target.process_revision)),
+            "The displayed annotation context changed. Try again on the current image."
+        );
+        ensure!(
+            !matches!(command, AnnotationCommand::SetMode(Some(_)))
+                || self.labeling_tool().is_none(),
+            "Finish segmentation labeling before activating another canvas tool"
+        );
+        self.edit_annotations(|editor, context| editor.handle(command, context))
+    }
+
+    /// Route a gesture to the manual editor or the active segmentation brush.
+    fn route_canvas_input(&mut self, target: CanvasTarget, input: ToolInput) {
+        if self.last_output.images.is_empty() || target != self.canvas_target() {
             return;
         }
-        if let Some(tool) = id.and_then(|id| self.tool_manager.tools.get_mut(&id))
-            && tool.is_enabled()
-            && let Err(error) = tool.handle_input(input)
-        {
+        let labeling = self.labeling_tool();
+        let owner = match input {
+            ToolInput::InteractionStart(..) => {
+                self.gesture_owner = if let Some(id) = labeling {
+                    if !self.segmentation_inputs.get(&id).is_some_and(|input| {
+                        input.grid == target.grid
+                            && input.shape.contains_position(target.coordinates.position())
+                    }) {
+                        self.report_error(
+                            "Canvas input failed",
+                            &anyhow!("Segmentation labeling requires the tool's input grid"),
+                        );
+                        return;
+                    }
+                    Some(GestureOwner::Segmentation(id))
+                } else if self.annotation_editor.mode() == Some(ManualAnnotationTool::LassoCounts) {
+                    Some(GestureOwner::Manual)
+                } else {
+                    None
+                };
+                self.gesture_owner
+            }
+            ToolInput::InteractionMove(..) => self.gesture_owner,
+            ToolInput::InteractionEnd => self.gesture_owner.take(),
+            ToolInput::HandleClick(..)
+                if labeling.is_none() && self.annotation_editor.mode().is_some() =>
+            {
+                Some(GestureOwner::Manual)
+            }
+            _ => None,
+        };
+        let result = match owner {
+            Some(GestureOwner::Manual) => self.edit_annotations(|editor, context| {
+                match input {
+                    ToolInput::HandleClick(x, y) => editor.click(context, x, y)?,
+                    ToolInput::InteractionStart(x, y) => editor.start_gesture(context, x, y)?,
+                    ToolInput::InteractionMove(x, y) => editor.move_gesture(context, x, y)?,
+                    ToolInput::InteractionEnd => editor.end_gesture(context)?,
+                    ToolInput::Message(_) => {}
+                }
+                Ok(None)
+            }),
+            Some(GestureOwner::Segmentation(id)) if labeling == Some(id) => self
+                .tool_manager
+                .tools
+                .get_mut(&id)
+                .map_or(Ok(()), |tool| tool.handle_input(input)),
+            _ => Ok(()),
+        };
+        if let Err(error) = result {
             self.report_error("Canvas input failed", &error);
         }
     }
@@ -931,7 +1054,7 @@ impl Pipeline {
             }
         }
         self.publish_lost_channels_warning();
-        self.overlays_dirty |= self.publish_tool_state();
+        self.overlays_dirty |= self.tool_manager.publish();
         if mem::take(&mut self.overlays_dirty) {
             self.publish_overlays();
         }
@@ -948,9 +1071,7 @@ impl Pipeline {
         }
         self.tool_manager.reconcile(pending);
         for (index, tool) in self.tool_manager.tools.values_mut().enumerate() {
-            let processing_changed = tool.reconcile_state();
-            let annotations_changed = tool.take_annotation_changes();
-            if (processing_changed || annotations_changed) && tool.is_enabled() {
+            if tool.reconcile_state() && tool.is_enabled() {
                 pending.request_processing(index);
             }
         }

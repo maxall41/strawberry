@@ -63,14 +63,16 @@ impl LoadedEntry {
             "AutomaticSegmentationState" => BackendToolType::AutomaticSegmentation,
             "CompositorState" => BackendToolType::Compositor,
             "ContrastState" => BackendToolType::Contrast,
-            "CounterState" => BackendToolType::Counter,
+            "AutomaticCounterState" => BackendToolType::Counter,
             "DecomposerState" => BackendToolType::Decomposer,
             "DifferenceOfGaussiansState" => BackendToolType::DifferenceOfGaussians,
             "GaussianBlurState" => BackendToolType::GaussianBlur,
             "GrayscaleState" => BackendToolType::Grayscale,
             "LocalMaximaState" => BackendToolType::LocalMaxima,
             "MorphologyState" => BackendToolType::Morphology,
-            "NerveTracerState" => BackendToolType::NerveTracer,
+            "CounterState" | "NerveTracerState" => {
+                anyhow::bail!("This pipeline contains an unsupported legacy annotation tool: {tag}")
+            }
             "ObjectSizeFilterState" => BackendToolType::ObjectSizeFilter,
             "RollingBallState" => BackendToolType::RollingBall,
             "SobelState" => BackendToolType::Sobel,

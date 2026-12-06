@@ -1359,7 +1359,7 @@ impl FrontendMessageHandler for AutomaticSegmentationView {
     /// Extract this tool’s settings from a backend state update.
     fn extract_state(state: ToolState) -> Option<Self::State> {
         if let ToolState::AutomaticSegmentationState(state) = state {
-            Some(state)
+            Some(*state)
         } else {
             None
         }

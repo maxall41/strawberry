@@ -6,10 +6,10 @@ use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, Inference
 use strawberry_processing::threshold::AutoThresholdMethod;
 
 use super::{
-    AnnotationGrid, AnnotationKind, AnnotationLayerId, AnnotationPlacement, AnnotationSelection,
-    BackendToolType, BrushRadius, CanvasTarget, ClassId, Coordinates, CountReviewTarget,
-    DatasetImportMode, ExportScope, ImageArrangement, ObjectSizeFilterMode, Position, RgbColor,
-    SegmentationOutputMode, Shape, StrokeId, ToolState, overlay::OverlayCollection,
+    AnnotationGrid, AnnotationKind, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
+    AnnotationLoadConfirmation, AnnotationSnapshot, BackendToolType, BrushRadius, CanvasTarget,
+    ClassId, Coordinates, DatasetImportMode, ExportScope, ImageArrangement, ManualAnnotationTool,
+    ObjectSizeFilterMode, RgbColor, SegmentationOutputMode, Shape, StrokeId, ToolState,
 };
 
 /// The displayed output plane.
@@ -21,8 +21,9 @@ pub struct OutputFrame {
     pub image: Arc<RgbaImage>,
     pub grid: AnnotationGrid,
     pub process_revision: u64,
-    pub annotation_overlays: OverlayCollection,
-    pub annotation_layers_for_export: Vec<AnnotationLayerId>,
+    pub annotation_input_revision: u64,
+    pub annotations: Arc<AnnotationSnapshot>,
+    pub segmentation_labeling: bool,
     pub is_current: bool,
 }
 
@@ -125,36 +126,59 @@ pub enum SobelMessage {
     ToggleThreshold(bool),
 }
 
-#[derive(Debug, Clone)]
-pub enum NerveTracerMessage {
-    CommitCurrentPathSegments(AnnotationSelection),
-    DeleteUncomittedPathSegment(usize, AnnotationSelection),
-    DeletePathSegmentInCommitedPath(usize, usize, AnnotationSelection),
-    DeletePath(usize, AnnotationSelection),
-    LoadTraces(PathBuf, AnnotationPlacement, AnnotationSelection),
-    SelectChannel(usize),
+/// How to resolve completed draft segments before saving a trace layer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DraftResolution {
+    RequireResolved,
+    Commit,
+    Discard,
 }
 
-// Note: counter module types need to be forward-declared since they're in the backend crate
-// We use a placeholder type here that will be resolved when the backend crate depends on this
-#[derive(Debug, Clone)]
-pub enum CountMessage {
-    NewCountType(u16),
+/// Actions on the selected layer or its records on the displayed plane.
+#[derive(Clone, Debug)]
+pub enum AnnotationEdit {
+    AddCountType,
     DeleteCountType(u16),
     ToggleCountTypeVisibility(u16),
-    SetMode(CounterMode),
-    SetActiveCountType(u16),
-    SetActiveTool(Option<CounterTool>),
-    LoadCounts(PathBuf, AnnotationPlacement, AnnotationSelection),
-    CopyToManual,
-    ReviewNavigatePrevious,
-    ReviewNavigateNext,
-    DeleteCurrentCount(CountReviewTarget),
-    DeletionLasso(Vec<(u64, u64)>),
+    SelectCountType(u16),
+    ReviewCount { type_id: u16, index: usize },
+    NavigateCounts { forward: bool },
+    DeleteCount { type_id: u16, index: usize },
+    CommitPath,
+    DeleteDraft(usize),
+    DeletePath(usize),
+    DeleteSegment { path: usize, segment: usize },
 }
 
-// Import counter types from state module
-use crate::{CounterMode, CounterTool};
+/// Layer and file operations owned by the annotation editor.
+#[derive(Clone, Debug)]
+pub enum AnnotationCommand {
+    SetMode(Option<ManualAnnotationTool>),
+    CreateLayer(AnnotationLayerKind),
+    SelectLayer(AnnotationLayerKey),
+    RenameLayer {
+        target: AnnotationLayerTarget,
+        name: String,
+    },
+    DeleteLayer {
+        target: AnnotationLayerTarget,
+    },
+    ToggleVisibility(AnnotationLayerKey),
+    ConvertToManual(AnnotationLayerTarget),
+    Edit {
+        target: AnnotationLayerTarget,
+        edit: AnnotationEdit,
+    },
+    Save {
+        target: AnnotationLayerTarget,
+        path: PathBuf,
+        drafts: DraftResolution,
+    },
+    Load {
+        path: PathBuf,
+        kind: AnnotationLayerKind,
+    },
+}
 
 #[derive(Debug, Clone)]
 pub enum PipelineObjectMessage {
@@ -171,8 +195,6 @@ pub enum PipelineObjectMessage {
     SobelMessage(SobelMessage),
     ThresholdMessage(ThresholdMessage),
     WatershedMessage(WatershedMessage),
-    CountMessage(CountMessage),
-    NerveTracerMessage(NerveTracerMessage),
 }
 
 /// Severity of a `UserFeedback` toast; drives the toast's progress bar color.
@@ -274,6 +296,7 @@ pub enum PipelineCommand {
     Load {
         files: Vec<PathBuf>,
         arrangement: ImageArrangement,
+        confirmed_annotations: Option<AnnotationLoadConfirmation>,
         reply: CommandResult,
     },
     SelectView {
@@ -285,11 +308,9 @@ pub enum PipelineCommand {
         scope: ExportScope,
         reply: CommandResult,
     },
-    SaveAnnotations {
-        layer: AnnotationLayerId,
-        tile: Position,
-        load_generation: u64,
-        path: PathBuf,
+    Annotations {
+        target: CanvasTarget,
+        command: AnnotationCommand,
         reply: CommandResult,
     },
     HandleClick(u64, u64, CanvasTarget),

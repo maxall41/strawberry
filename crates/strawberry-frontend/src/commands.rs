@@ -1,7 +1,5 @@
 use crate::gui::actions::actions;
-use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
 
 use gpui::{Action, App, AppContext, Entity, Focusable, Render};
 use strawberry_types::{BackendToolType, CommandSender, ToolFrontend, ToolId};
@@ -11,13 +9,11 @@ use crate::tools::FrontendMessageHandler;
 use crate::tools::automatic_segmentation::AutomaticSegmentationView;
 use crate::tools::compositor::CompositorView;
 use crate::tools::contrast::ContrastView;
-use crate::tools::counter::CounterView;
 use crate::tools::decomposer::DecomposerView;
 use crate::tools::difference_of_gaussians::DifferenceOfGaussiansView;
 use crate::tools::gaussian_blur::GaussianBlurView;
 use crate::tools::local_maxima::LocalMaximaView;
 use crate::tools::morphology::MorphologyView;
-use crate::tools::nervetracer::NerveTracerView;
 use crate::tools::object_size_filter::ObjectSizeFilterView;
 use crate::tools::rolling_ball::RollingBallView;
 use crate::tools::sobel::SobelView;
@@ -52,7 +48,6 @@ actions!([
     ManagerSettings,
     DecomposerSettings,
     SobelSettings,
-    NerveTracerSettings,
 ]);
 
 /// The right-aligned text on a palette row: e.g., "Tool" or keyboard shortcut
@@ -143,7 +138,6 @@ pub fn install(
     cx: &mut App,
     sidebar: &Entity<ToolSidebar>,
     tx: CommandSender,
-    image_directory: Arc<RwLock<Option<PathBuf>>>,
 ) -> Rc<[PalleteCommand]> {
     let mut commands = vec![
         register_tool(
@@ -162,16 +156,7 @@ pub fn install(
             tx.clone(),
             ContrastView::new,
         ),
-        register_tool(
-            cx,
-            sidebar,
-            CounterSettings,
-            BackendToolType::Counter,
-            tx.clone(),
-            move |receiver, sender, cx| {
-                CounterView::new(receiver, sender, image_directory.clone(), cx)
-            },
-        ),
+        register_tool_kind(cx, sidebar, CounterSettings, BackendToolType::Counter, None),
         register_tool(
             cx,
             sidebar,
@@ -264,16 +249,8 @@ pub fn install(
             sidebar,
             SobelSettings,
             BackendToolType::Sobel,
-            tx.clone(),
-            SobelView::new,
-        ),
-        register_tool(
-            cx,
-            sidebar,
-            NerveTracerSettings,
-            BackendToolType::NerveTracer,
             tx,
-            NerveTracerView::new,
+            SobelView::new,
         ),
     ];
 

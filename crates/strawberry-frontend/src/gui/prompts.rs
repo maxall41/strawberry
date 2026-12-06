@@ -3,10 +3,8 @@
     reason = "Native dialogs run on GPUI's main-thread window context"
 )]
 
-use std::collections::HashSet;
-
 use gpui::{AsyncWindowContext, PromptLevel};
-use strawberry_types::{AnnotationPlacement, ExportScope, Position, Shape};
+use strawberry_types::{ExportScope, Shape};
 
 /// How the user chose to load several images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,69 +49,6 @@ pub async fn ask_image_arrangement(
             ("Channels", ImportChoice::Channels),
             ("Stack", ImportChoice::Stack),
             ("Hyperstack", ImportChoice::Hyperstack),
-        ],
-    )
-    .await
-}
-
-/// Ask where annotations read from a file load, given the positions of `shape` they were
-/// `saved` on. Annotations saved on several positions load onto the current position or split
-/// across positions, and those saved on another loaded position load onto the current or saved
-/// one. Annotations saved on positions `shape` lacks cannot be split, so the user is warned and
-/// may only load them onto the current position. Otherwise they load onto the `selected`
-/// position without asking.
-pub async fn ask_annotation_placement(
-    cx: &mut AsyncWindowContext,
-    annotations: &str,
-    saved: &HashSet<Position>,
-    selected: Position,
-    shape: Shape,
-) -> Option<AnnotationPlacement> {
-    if shape.position_count() <= 1 {
-        return Some(AnnotationPlacement::CurrentPosition);
-    }
-    let missing = saved
-        .iter()
-        .filter(|&&position| !shape.contains_position(position))
-        .count();
-    if missing > 0 {
-        return choose(
-            cx,
-            &format!("These {annotations} were saved on {missing} image(s) that are not loaded."),
-            None,
-            &[(
-                "Load onto Current Image",
-                AnnotationPlacement::CurrentPosition,
-            )],
-        )
-        .await;
-    }
-    let (message, split_label) = match saved.len() {
-        0 => return Some(AnnotationPlacement::CurrentPosition),
-        1 => {
-            if saved.contains(&selected) {
-                return Some(AnnotationPlacement::CurrentPosition);
-            }
-            (
-                format!("These {annotations} were saved on another image."),
-                "Load onto Saved Image",
-            )
-        }
-        count => (
-            format!("These {annotations} span {count} images."),
-            "Split Across Images",
-        ),
-    };
-    choose(
-        cx,
-        &message,
-        None,
-        &[
-            (
-                "Load onto Current Image",
-                AnnotationPlacement::CurrentPosition,
-            ),
-            (split_label, AnnotationPlacement::SplitByPosition),
         ],
     )
     .await

@@ -379,12 +379,6 @@ pub struct Position {
 }
 
 impl Position {
-    /// Return whether two positions lie on the same mosaic tile.
-    #[must_use]
-    pub const fn shares_tile_with(self, other: Self) -> bool {
-        self.y == other.y && self.x == other.x
-    }
-
     /// Return the coordinates of one channel at this position.
     #[must_use]
     pub const fn with_channel(self, c: usize) -> Coordinates {

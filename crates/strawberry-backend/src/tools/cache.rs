@@ -7,10 +7,10 @@ use std::{
 use image::RgbaImage;
 use strawberry_types::{
     AutomaticSegmentationState, CacheSlot, ChannelSet, ClassId, CompositorState, ContrastState,
-    CounterMode, CounterState, DecomposerState, DifferenceOfGaussiansState, GaussianBlurState,
-    GrayscaleState, ImageCollection, LocalMaximaState, MorphologyState, NerveTracerState,
-    ObjectSizeFilterState, RgbColor, RollingBallState, SegmentationOutputMode, Shape, SobelState,
-    StageImages, ThresholdState, WatershedState,
+    CounterState, DecomposerState, DifferenceOfGaussiansState, GaussianBlurState, GrayscaleState,
+    ImageCollection, LocalMaximaState, MorphologyState, ObjectSizeFilterState, RgbColor,
+    RollingBallState, SegmentationOutputMode, Shape, SobelState, StageImages, ThresholdState,
+    WatershedState,
 };
 
 pub trait SyncState {
@@ -43,6 +43,7 @@ macro_rules! processing_states {
 }
 processing_states!(
     ContrastState,
+    CounterState,
     DecomposerState,
     DifferenceOfGaussiansState,
     GaussianBlurState,
@@ -62,24 +63,6 @@ impl SyncState for CompositorState {
     /// Capture the channel selection used for composition, leaving out the runtime channel count.
     fn capture_settings(&self) -> Self::Settings {
         self.enabled_channels.clone()
-    }
-}
-
-impl SyncState for CounterState {
-    type Settings = CounterMode;
-
-    /// Capture the mode that determines whether to detect objects.
-    fn capture_settings(&self) -> Self::Settings {
-        self.mode
-    }
-}
-
-impl SyncState for NerveTracerState {
-    type Settings = usize;
-
-    /// Capture the channel used for tracing.
-    fn capture_settings(&self) -> Self::Settings {
-        self.selected_channel
     }
 }
 

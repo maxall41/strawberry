@@ -2,9 +2,9 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 
 use crate::{
-    AnnotationView, BackendToolType, CacheSlot, ChannelSet, ImageAnnotations, ImageCollection,
-    PersistedState, PipelineData, PipelineObjectMessage, PlaneProgress, Position, Shape,
-    StageImages, ToolId, ToolInput, ToolState, overlay::ToolOverlay,
+    BackendToolType, CacheSlot, ChannelSet, ImageAnnotations, ImageCollection, PersistedState,
+    PipelineData, PipelineObjectMessage, PlaneProgress, Position, Shape, StageImages, ToolId,
+    ToolInput, ToolState, overlay::ToolOverlay,
 };
 
 /// Named files stored alongside a tool's configuration in a pipeline archive.
@@ -91,16 +91,13 @@ pub trait ToolBackend: Send + Sync {
     ) {
     }
 
-    /// Let this tool adopt the `AnnotationView` produced at the end of the pipeline.
-    fn adopt_annotation_view(&mut self, _view: AnnotationView<'_>) {}
-
-    /// Return whether an authoring operation needs to run the annotation pipeline again.
-    fn take_annotation_changes(&mut self) -> bool {
-        false
-    }
-
     /// Check if this tool is currently enabled
     fn is_enabled(&self) -> bool;
+
+    /// Return whether this tool is accepting training labels on the canvas.
+    fn is_labeling(&self) -> bool {
+        false
+    }
 
     /// Handle a tool message or canvas interaction.
     ///
@@ -167,13 +164,14 @@ pub trait ToolBackend: Send + Sync {
             anyhow::bail!("Expected an externally tagged tool state");
         };
         anyhow::ensure!(variants.len() == 1, "Expected one tool state variant");
-        let expected = serde_value::Value::String(format!("{:?}State", self.iam()));
+        let kind = self.iam();
+        let tag = match kind {
+            BackendToolType::Counter => "AutomaticCounterState".into(),
+            _ => format!("{kind:?}State"),
+        };
+        let expected = serde_value::Value::String(tag);
         let Some(fields) = variants.remove(&expected) else {
-            anyhow::bail!(
-                "Expected {:?}State variant for {:?}",
-                self.iam(),
-                self.iam()
-            );
+            anyhow::bail!("Unexpected persisted state for {}", kind.get_label());
         };
         self.load_fields(fields, assets, cli)
     }

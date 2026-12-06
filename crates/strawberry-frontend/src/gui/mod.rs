@@ -1,4 +1,5 @@
 pub mod actions;
+pub mod annotations;
 pub mod busy;
 pub mod button;
 pub mod code_editor;

@@ -1290,6 +1290,11 @@ impl AutomaticSegmentation {
 }
 #[async_trait]
 impl ToolBackend for AutomaticSegmentation {
+    /// Report whether training labels currently own canvas input.
+    fn is_labeling(&self) -> bool {
+        self.state.is_enabled && self.state.training
+    }
+
     crate::impl_tool_backend_basics!(AutomaticSegmentation, replace_input);
     /// Serialize the trained model as an optional pipeline asset.
     fn pipeline_assets(&self) -> Result<ToolAssets> {
@@ -1404,7 +1409,7 @@ impl ToolBackend for AutomaticSegmentation {
     }
     /// Return a snapshot of the tool settings for subscribers.
     fn get_state(&self) -> ToolState {
-        ToolState::AutomaticSegmentationState(self.state.clone())
+        ToolState::AutomaticSegmentationState(Box::new(self.state.clone()))
     }
     /// Preview the selected position while training or report progress while segmenting all positions.
     async fn process(

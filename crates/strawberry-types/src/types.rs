@@ -1,7 +1,7 @@
 use core::fmt;
 use std::collections::HashMap;
 
-use crate::{ChannelCaching, ChannelHandling, Position, ToolChannels};
+use crate::{ChannelCaching, ChannelHandling, ToolChannels};
 
 /// Coalesces processing requests at the earliest requested tool index.
 #[derive(Default)]
@@ -38,7 +38,6 @@ pub enum BackendToolType {
     Threshold,
     Watershed,
     Decomposer,
-    NerveTracer,
 }
 
 impl BackendToolType {
@@ -61,7 +60,6 @@ impl BackendToolType {
             Self::Threshold => "Threshold",
             Self::Watershed => "Watershed",
             Self::Decomposer => "Decomposer",
-            Self::NerveTracer => "Nerve Tracer",
         }
     }
 
@@ -74,10 +72,9 @@ impl BackendToolType {
     #[must_use]
     pub const fn get_channel_handling(&self) -> ChannelHandling {
         match self {
-            Self::AutomaticSegmentation
-            | Self::Compositor
-            | Self::Decomposer
-            | Self::NerveTracer => ChannelHandling::WholeInput,
+            Self::AutomaticSegmentation | Self::Compositor | Self::Decomposer => {
+                ChannelHandling::WholeInput
+            }
             Self::Counter => ChannelHandling::Selected(ChannelCaching::Together),
             Self::Contrast
             | Self::DifferenceOfGaussians
@@ -140,40 +137,8 @@ pub struct ToolSummary {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineState {
-    pub annotation_exports: crate::AnnotationExports,
     pub tools: Vec<ToolSummary>,
     pub selected_tool: Option<ToolId>,
-}
-
-/// Where annotations read from a file are placed among the loaded positions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AnnotationPlacement {
-    /// Place every annotation on the current position.
-    CurrentPosition,
-    /// Place each annotation on the position its slice number refers to on the current tile.
-    SplitByPosition,
-}
-
-impl AnnotationPlacement {
-    /// Return the position an annotation saved on `saved` loads onto while `selected` is shown.
-    #[must_use]
-    pub const fn get_target(self, selected: Position, saved: Position) -> Position {
-        match self {
-            Self::CurrentPosition => selected,
-            Self::SplitByPosition => saved,
-        }
-    }
-
-    /// Create the map that gathers imported annotations by target position. Loading onto the
-    /// current position starts it with that position empty, so the import replaces the
-    /// position's annotations even when the file holds none.
-    #[must_use]
-    pub fn create_import_map<T: Default>(self, selected: Position) -> HashMap<Position, T> {
-        match self {
-            Self::CurrentPosition => HashMap::from([(selected, T::default())]),
-            Self::SplitByPosition => HashMap::new(),
-        }
-    }
 }
 
 /// Controls which planes should be exported

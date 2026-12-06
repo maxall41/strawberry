@@ -679,6 +679,7 @@ impl CliProcessor {
             .send(PipelineCommand::Load {
                 files: image_group.loaded_files.clone(),
                 arrangement: image_group.arrangement.clone(),
+                confirmed_annotations: None,
                 reply,
             })
             .map_err(|e| anyhow!("Failed to send load command for group {group_name}: {e}"))?;
