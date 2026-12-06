@@ -339,7 +339,7 @@ impl FrontendMessageHandler for MorphologyView {
                     eprintln!("Cannot display element_size in the numeric control");
                     return;
                 };
-                c.value = display_value;
+                c.set_value(display_value);
                 cx.notify();
             });
         }

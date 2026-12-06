@@ -197,7 +197,7 @@ impl FrontendMessageHandler for WatershedView {
     fn on_state_changed(&mut self, new_state: &WatershedState, cx: &mut Context<Self>) {
         if let Some(ref ctrl) = self.sigma_control {
             ctrl.update(cx, |c, cx| {
-                c.value = new_state.sigma;
+                c.set_value(new_state.sigma);
                 cx.notify();
             });
         }
@@ -208,7 +208,7 @@ impl FrontendMessageHandler for WatershedView {
                     eprintln!("Cannot display min_distance in the numeric control");
                     return;
                 };
-                c.value = display_value;
+                c.set_value(display_value);
                 cx.notify();
             });
         }

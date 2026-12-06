@@ -34,6 +34,7 @@ use gui::icon::Icon;
 use gui::palette::{CommandPalette, PaletteDismissed};
 use gui::prompts::{
     ImportChoice, ask_export_scope, ask_image_arrangement, confirm_discard_annotations,
+    confirm_input_change,
 };
 use gui::sidebar::{ToolSelected, ToolSidebar};
 use gui::theme;
@@ -55,8 +56,8 @@ use std::{mem, panic, ptr};
 use strawberry_backend::{Pipeline, hyperstack::collect_file_names};
 use strawberry_types::{
     AnnotationCommand, AnnotationSnapshot, CanvasTarget, Coordinates, ExportScope, FeedbackLevel,
-    FrontendMessage, ImageArrangement, ManualAnnotationTool, OutputFrame, PipelineCommand,
-    PipelineProgress, PlaneProgress, Shape,
+    FrontendMessage, ImageArrangement, InputChangeConfirmation, ManualAnnotationTool, OutputFrame,
+    PipelineCommand, PipelineProgress, PlaneProgress, Shape,
     overlay::{CircleStyle, OverlayCollection, OverlayElement},
 };
 use tokio::{
@@ -559,6 +560,37 @@ impl PrimaryViewer {
             eprintln!("Failed to request overlays: {e}");
         }
 
+        let (reply, input_change_subscription) = oneshot::channel();
+        let _ = self
+            .command_sender
+            .send(PipelineCommand::SubscribeInputChange(reply));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(mut receiver) = input_change_subscription.await else {
+                return;
+            };
+            let mut prompted_id = None;
+            loop {
+                let confirmation = receiver.borrow_and_update().clone();
+                if let Some(confirmation) = confirmation
+                    && prompted_id != Some(confirmation.id)
+                {
+                    prompted_id = Some(confirmation.id);
+                    if this
+                        .update_in(cx, |this, window, cx| {
+                            this.prompt_input_change(confirmation, window, cx);
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                if receiver.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+
         cx.spawn_in(window, async move |this, cx| {
             let mut closed = false;
             loop {
@@ -690,6 +722,24 @@ impl PrimaryViewer {
                     break;
                 }
             }
+        })
+        .detach();
+    }
+
+    /// Prompt the user to confirm resetting downstream tools for a pending pipeline edit.
+    fn prompt_input_change(
+        &self,
+        confirmation: InputChangeConfirmation,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let sender = self.command_sender.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            let confirmed = confirm_input_change(cx, &confirmation).await;
+            let _ = sender.send(PipelineCommand::ResolveInputChange {
+                id: confirmation.id,
+                confirmed,
+            });
         })
         .detach();
     }

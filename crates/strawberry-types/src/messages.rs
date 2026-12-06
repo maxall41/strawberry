@@ -4,6 +4,7 @@ use std::sync::Arc;
 use strawberry_processing::local_maxima::ThresholdType;
 use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, InferenceConfig};
 use strawberry_processing::threshold::AutoThresholdMethod;
+use strawberry_processing::z_stack::ZStackMethod;
 
 use super::{
     AnnotationKind, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
@@ -140,6 +141,11 @@ pub enum SobelMessage {
     ToggleThreshold(bool),
 }
 
+#[derive(Debug, Clone)]
+pub enum ZStackMessage {
+    SetMethod(ZStackMethod),
+}
+
 /// How to resolve completed draft segments before saving a trace layer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DraftResolution {
@@ -218,6 +224,7 @@ pub enum PipelineObjectMessage {
     ObjectSizeFilterMessage(ObjectSizeFilterMessage),
     RollingBallMessage(RollingBallMessage),
     SobelMessage(SobelMessage),
+    ZStackMessage(ZStackMessage),
     ThresholdMessage(ThresholdMessage),
     WatershedMessage(WatershedMessage),
 }
@@ -248,6 +255,20 @@ pub struct PlaneProgress {
     pub completed: usize,
     /// Number of planes the stage processes in this run.
     pub total: usize,
+}
+
+/// Describes state a single tool will discard when its upstream input changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolResetNotice {
+    pub label: String,
+    pub impact: String,
+}
+
+/// Requests user confirmation before an edit resets input-dependent downstream tools.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputChangeConfirmation {
+    pub id: u64,
+    pub affected: Vec<ToolResetNotice>,
 }
 
 #[derive(Debug, Clone)]
@@ -302,6 +323,13 @@ pub enum PipelineCommand {
         id: super::ToolId,
         message: PipelineObjectMessage,
     },
+    ResolveInputChange {
+        id: u64,
+        confirmed: bool,
+    },
+    SubscribeInputChange(
+        tokio::sync::oneshot::Sender<tokio::sync::watch::Receiver<Option<InputChangeConfirmation>>>,
+    ),
     SubscribePipeline(
         tokio::sync::oneshot::Sender<tokio::sync::watch::Receiver<super::PipelineState>>,
     ),

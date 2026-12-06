@@ -58,6 +58,11 @@ impl ToolBackend for Counter {
         BackendToolType::Counter
     }
 
+    /// Report that counting only emits annotations and passes images through unchanged.
+    fn modifies_downstream_images(&self) -> bool {
+        false
+    }
+
     /// Measure the selected input channels and retain their unchanged image planes.
     async fn process(
         &mut self,

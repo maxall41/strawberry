@@ -14,6 +14,27 @@ impl ToolEvents {
             .unwrap_or_else(PoisonError::into_inner)
             .push(event);
     }
+    /// Return the number of queued frontend events.
+    pub fn len(&self) -> usize {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+    /// Return whether no frontend events are currently queued.
+    pub fn is_empty(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+    /// Drop any queued frontend events added after `len`.
+    pub fn truncate(&self, len: usize) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .truncate(len);
+    }
     /// Return and clear all queued frontend events.
     pub fn drain(&self) -> Vec<FrontendMessage> {
         mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
@@ -32,7 +53,38 @@ impl ToolBase {
 }
 #[macro_export]
 macro_rules! impl_tool_backend_basics {
-    ($tool_type:ty $(, $replace_input:ident)?) => {
+    ($tool_type:ty) => {
+        $crate::impl_tool_backend_basics!(@common $tool_type);
+        /// Dry-run `message` on a copy of the settings to detect downstream image changes.
+        fn preview_message_affects_downstream_images(
+            &mut self,
+            message: &strawberry_types::PipelineObjectMessage,
+        ) -> bool {
+            if !self.modifies_downstream_images() {
+                return false;
+            }
+            let saved_state = self.state.clone();
+            let before_settings = $crate::tools::cache::SyncState::capture_settings(&saved_state);
+            let event_count = self.base.events.len();
+            let applied = self
+                .handle_input(strawberry_types::ToolInput::Message(message.clone()))
+                .is_ok();
+            let changed = applied
+                && $crate::tools::cache::SyncState::processing_differs(
+                    &self.state,
+                    &before_settings,
+                );
+            self.state = saved_state;
+            self.base.events.truncate(event_count);
+            changed
+        }
+        $crate::impl_tool_cache!();
+    };
+    ($tool_type:ty, $replace_input:ident) => {
+        $crate::impl_tool_backend_basics!(@common $tool_type);
+        $crate::impl_tool_cache!($replace_input);
+    };
+    (@common $tool_type:ty) => {
         /// Expose mutable settings for pipeline persistence.
         fn persisted_state_mut(&mut self) -> Option<&mut dyn strawberry_types::PersistedState> {
             Some(&mut self.state)
@@ -49,7 +101,6 @@ macro_rules! impl_tool_backend_basics {
         fn drain_events(&mut self) -> Vec<strawberry_types::FrontendMessage> {
             self.base.events.drain()
         }
-        $crate::impl_tool_cache!($($replace_input)?);
     };
 }
 

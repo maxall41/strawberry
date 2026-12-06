@@ -21,15 +21,19 @@ use strawberry_processing::{
 use strawberry_types::{
     AnnotationCommand, AnnotationLayerTarget, AnnotationLoadConfirmation, BackendToolType,
     CanvasTarget, CommandResult, CommandSender, Coordinates, Dimension, ExportScope,
-    FrontendMessage, ImageArrangement, ImageCollection, ManualAnnotationTool, OutputFrame,
-    PendingProcessing, PipelineCommand, PipelineData, PipelineObjectMessage, PipelineProgress,
-    ToolId, ToolInput, describe_lost_channels, overlay,
+    FrontendMessage, ImageArrangement, ImageCollection, InputChangeConfirmation,
+    ManualAnnotationTool, OutputFrame, PendingProcessing, PipelineCommand, PipelineData,
+    PipelineObjectMessage, PipelineProgress, ToolId, ToolInput, ToolState,
+    describe_lost_channels, overlay,
 };
 
 use annotations::{AnnotationContext, AnnotationEditor, ImagePoint};
 use canvas::{GestureOwner, resolve_canvas_owner};
 use stage::{CacheLookup, PassProgress, ProcessingPass};
-use tools::{ToolManager, manager::ToolInstance};
+use tools::{
+    ToolManager,
+    manager::{AffectedTool, GuardedMutation, PendingInputChange, ToolInstance},
+};
 use utils::file_io::ImageArchiveWriter;
 
 mod annotations;
@@ -76,6 +80,12 @@ pub struct Pipeline {
     colorspace_converter: GpuColorspaceConverter,
     /// Composites the channels at the displayed position for `ExportScope::CompositeView`.
     fallback_compositor: GpuCompositor,
+    /// Deferred edit waiting for user confirmation to reset downstream tools.
+    pending_input_change: Option<PendingInputChange>,
+    /// Publishes the active input-change confirmation request without broadcast lag loss.
+    input_change_sender: watch::Sender<Option<InputChangeConfirmation>>,
+    /// Monotonic identifier for pending input-change confirmation prompts.
+    next_confirmation_id: u64,
 }
 
 impl Pipeline {
@@ -91,6 +101,7 @@ impl Pipeline {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (output_tx, output_rx) = broadcast::channel(1000);
         let (frame_tx, frame_rx) = watch::channel(None);
+        let (input_change_tx, _) = watch::channel(None);
 
         let gpu_image_processor = Arc::new(GpuImageProcessor::new().await?);
 
@@ -113,6 +124,9 @@ impl Pipeline {
             gpu: gpu_image_processor.clone(),
             fallback_compositor: GpuCompositor::new(gpu_image_processor.clone()).await?,
             colorspace_converter: GpuColorspaceConverter::new(gpu_image_processor).await?,
+            pending_input_change: None,
+            input_change_sender: input_change_tx,
+            next_confirmation_id: 1,
         };
 
         Ok((pipeline, command_tx, output_rx, frame_rx))
@@ -449,47 +463,42 @@ impl Pipeline {
             PipelineCommand::AddTool { kind, reply } => {
                 self.handle_add_tool(&kind, reply).await;
             }
-            PipelineCommand::RemoveTool(id) => self.tool_manager.remove_tool(id),
-            PipelineCommand::MoveTool { id, before } => {
-                if let Some(index) = self.tool_manager.move_tool(id, before) {
-                    pending_processing_from.request_processing(index);
-                }
-            }
+            PipelineCommand::RemoveTool(id) => self.handle_guarded_mutation(
+                GuardedMutation::RemoveTool(id),
+                pending_processing_from,
+            ),
+            PipelineCommand::MoveTool { id, before } => self.handle_guarded_mutation(
+                GuardedMutation::MoveTool { id, before },
+                pending_processing_from,
+            ),
             PipelineCommand::SelectTool(id) => self.tool_manager.select(id),
-            PipelineCommand::ToggleToolChannel { id, channel } => {
-                match self.tool_manager.toggle_channel(id, channel) {
-                    Ok(Some(index)) => pending_processing_from.request_processing(index),
-                    Ok(None) => {}
-                    Err(error) => self.report_error("Channel selection failed", &error),
-                }
-            }
+            PipelineCommand::ToggleToolChannel { id, channel } => self.handle_guarded_mutation(
+                GuardedMutation::ToggleToolChannel { id, channel },
+                pending_processing_from,
+            ),
             PipelineCommand::DismissLostChannels(id) => {
                 self.tool_manager.dismiss_lost_channels(id);
             }
-            PipelineCommand::SetEnabled { id, enabled } => self.handle_set_enabled(id, enabled),
-            PipelineCommand::ToolMessage { id, message } => self.handle_tool_message(id, message),
+            PipelineCommand::SetEnabled { id, enabled } => self.handle_guarded_mutation(
+                GuardedMutation::SetEnabled { id, enabled },
+                pending_processing_from,
+            ),
+            PipelineCommand::ToolMessage { id, message } => self.handle_guarded_mutation(
+                GuardedMutation::ToolMessage { id, message },
+                pending_processing_from,
+            ),
+            PipelineCommand::ResolveInputChange { id, confirmed } => {
+                self.handle_resolve_input_change(id, confirmed, pending_processing_from);
+            }
+            PipelineCommand::SubscribeInputChange(reply) => {
+                let _ = reply.send(self.input_change_sender.subscribe());
+            }
             PipelineCommand::SubscribePipeline(reply) => {
                 self.overlays_dirty |= self.tool_manager.publish();
                 let _ = reply.send(self.tool_manager.subscribe_pipeline_state());
             }
-            PipelineCommand::SubscribeTool { id, reply } => {
-                self.overlays_dirty |= self.tool_manager.publish();
-                let _ = reply.send(
-                    self.tool_manager
-                        .tools
-                        .get(&id)
-                        .map(ToolInstance::subscribe_state),
-                );
-            }
-            PipelineCommand::SavePipeline { path, reply } => {
-                let result = self.tool_manager.save_pipeline(&path);
-                self.complete_operation(
-                    reply,
-                    result,
-                    "File operation failed",
-                    Some("Pipeline saved"),
-                );
-            }
+            PipelineCommand::SubscribeTool { id, reply } => self.handle_subscribe_tool(id, reply),
+            PipelineCommand::SavePipeline { path, reply } => self.handle_save_pipeline(&path, reply),
             PipelineCommand::LoadPipeline { path, cli, reply } => {
                 self.handle_load_pipeline(&path, cli, reply, pending_processing_from)
                     .await;
@@ -567,11 +576,152 @@ impl Pipeline {
         let _ = reply.send(result.map_err(|error| format!("{error:#}")));
     }
 
-    /// Enable or disable a tool, transferring canvas focus when enabling a labeling stage.
-    fn handle_set_enabled(&mut self, id: ToolId, enabled: bool) {
-        let Some(tool) = self.tool_manager.tools.get_mut(&id) else {
+    /// Clear any pending input-change confirmation and notify confirmation subscribers.
+    fn clear_pending_input_change(&mut self) {
+        self.pending_input_change = None;
+        self.input_change_sender.send_replace(None);
+    }
+
+    /// Apply a guarded edit when no downstream tools are affected, or defer it for confirmation.
+    fn handle_guarded_mutation(
+        &mut self,
+        mutation: GuardedMutation,
+        pending_processing_from: &mut PendingProcessing,
+    ) {
+        if self.pending_input_change.is_some() {
+            self.republish_cancelled_mutation(&mutation);
+            return;
+        }
+        let affected = self.tool_manager.find_input_change_impacts(&mutation);
+        if affected.is_empty() {
+            self.apply_guarded_mutation(mutation, pending_processing_from);
+            return;
+        }
+        self.request_input_change_confirmation(mutation, affected);
+    }
+
+    /// Store a deferred edit and publish a confirmation request listing every affected tool.
+    fn request_input_change_confirmation(
+        &mut self,
+        mutation: GuardedMutation,
+        affected: Vec<AffectedTool>,
+    ) {
+        if self.input_change_sender.receiver_count() == 0 {
+            self.republish_cancelled_mutation(&mutation);
+            return;
+        }
+        let id = self.next_confirmation_id;
+        self.next_confirmation_id = self.next_confirmation_id.wrapping_add(1).max(1);
+        let affected_ids = affected.iter().map(|tool| tool.id).collect();
+        let notices = affected.into_iter().map(|tool| tool.notice).collect();
+        self.pending_input_change = Some(PendingInputChange {
+            id,
+            mutation,
+            affected_ids,
+        });
+        self.input_change_sender
+            .send_replace(Some(InputChangeConfirmation {
+                id,
+                affected: notices,
+            }));
+    }
+
+    /// Apply or cancel a deferred pipeline edit once the user answers its confirmation prompt.
+    fn handle_resolve_input_change(
+        &mut self,
+        id: u64,
+        confirmed: bool,
+        pending_processing_from: &mut PendingProcessing,
+    ) {
+        let Some(pending) = self
+            .pending_input_change
+            .take_if(|pending| pending.id == id)
+        else {
             return;
         };
+        self.input_change_sender.send_replace(None);
+        if !confirmed {
+            self.republish_cancelled_mutation(&pending.mutation);
+            return;
+        }
+        let current_affected = self
+            .tool_manager
+            .find_input_change_impacts(&pending.mutation);
+        if current_affected
+            .iter()
+            .any(|tool| !pending.affected_ids.contains(&tool.id))
+        {
+            self.request_input_change_confirmation(pending.mutation, current_affected);
+            return;
+        }
+        let applied = self.apply_guarded_mutation(pending.mutation, pending_processing_from);
+        if applied && !current_affected.is_empty() {
+            self.cancel_canvas_input();
+            for affected in &current_affected {
+                if let Some((index, _, tool)) = self.tool_manager.tools.get_full_mut(&affected.id) {
+                    tool.reset_for_input_change();
+                    tool.invalidate_cache();
+                    if tool.is_enabled() {
+                        pending_processing_from.request_processing(index);
+                    }
+                }
+            }
+            self.overlays_dirty = true;
+        }
+    }
+
+    /// Execute a pipeline mutation after any required confirmation has been granted, returning
+    /// whether the mutation succeeded.
+    fn apply_guarded_mutation(
+        &mut self,
+        mutation: GuardedMutation,
+        pending_processing_from: &mut PendingProcessing,
+    ) -> bool {
+        match mutation {
+            GuardedMutation::RemoveTool(id) => {
+                let existed = self.tool_manager.tools.contains_key(&id);
+                self.tool_manager.remove_tool(id);
+                existed
+            }
+            GuardedMutation::MoveTool { id, before } => {
+                self.tool_manager.move_tool(id, before).is_some_and(|index| {
+                    pending_processing_from.request_processing(index);
+                    true
+                })
+            }
+            GuardedMutation::ToggleToolChannel { id, channel } => {
+                match self.tool_manager.toggle_channel(id, channel) {
+                    Ok(Some(index)) => {
+                        pending_processing_from.request_processing(index);
+                        true
+                    }
+                    Ok(None) => false,
+                    Err(error) => {
+                        self.report_error("Channel selection failed", &error);
+                        false
+                    }
+                }
+            }
+            GuardedMutation::SetEnabled { id, enabled } => self.handle_set_enabled(id, enabled),
+            GuardedMutation::ToolMessage { id, message } => self.handle_tool_message(id, message),
+        }
+    }
+
+    /// Re-emit the targeted tool's current state so cancelled controls revert visually.
+    fn republish_cancelled_mutation(&self, mutation: &GuardedMutation) {
+        if let Some(tool) = self.tool_manager.tools.get(&mutation.get_target_tool()) {
+            tool.republish_state();
+        }
+    }
+
+    /// Enable or disable a tool, transferring canvas focus when enabling a labeling stage.
+    fn handle_set_enabled(&mut self, id: ToolId, enabled: bool) -> bool {
+        let Some(tool) = self.tool_manager.tools.get_mut(&id) else {
+            return false;
+        };
+        if tool.is_enabled() == enabled {
+            return false;
+        }
         tool.set_enabled(enabled);
         if !enabled {
             tool.cancel_interaction();
@@ -581,21 +731,53 @@ impl Pipeline {
         } else if tool.is_labeling() {
             self.tool_manager.select(Some(id));
         }
+        true
     }
 
     /// Deliver one tool message and select the tool if it enters labeling mode.
-    fn handle_tool_message(&mut self, id: ToolId, message: PipelineObjectMessage) {
+    fn handle_tool_message(&mut self, id: ToolId, message: PipelineObjectMessage) -> bool {
         let Some(tool) = self.tool_manager.tools.get_mut(&id) else {
-            return;
+            return false;
         };
         let was_labeling = tool.is_labeling();
         match tool.handle_message(message) {
-            Ok(()) if !was_labeling && tool.is_labeling() => {
-                self.tool_manager.select(Some(id));
+            Ok(()) => {
+                if !was_labeling && tool.is_labeling() {
+                    self.tool_manager.select(Some(id));
+                }
+                true
             }
-            Err(error) => self.report_error("Tool command failed", &error),
-            Ok(()) => {}
+            Err(error) => {
+                self.report_error("Tool command failed", &error);
+                false
+            }
         }
+    }
+
+    /// Publish pending state and return a subscription to one tool instance's settings.
+    fn handle_subscribe_tool(
+        &mut self,
+        id: ToolId,
+        reply: oneshot::Sender<Option<watch::Receiver<ToolState>>>,
+    ) {
+        self.overlays_dirty |= self.tool_manager.publish();
+        let _ = reply.send(
+            self.tool_manager
+                .tools
+                .get(&id)
+                .map(ToolInstance::subscribe_state),
+        );
+    }
+
+    /// Save the live pipeline stack to disk and report the result.
+    fn handle_save_pipeline(&self, path: &Path, reply: CommandResult) {
+        let result = self.tool_manager.save_pipeline(path);
+        self.complete_operation(
+            reply,
+            result,
+            "File operation failed",
+            Some("Pipeline saved"),
+        );
     }
 
     /// Replace the live pipeline stack from a saved archive and schedule reprocessing.
@@ -611,6 +793,7 @@ impl Pipeline {
             .load_pipeline(path, cli, self.view.position())
             .await;
         if result.is_ok() {
+            self.clear_pending_input_change();
             self.cancel_canvas_input();
             for tool in self.tool_manager.tools.values_mut() {
                 if !self.input_images.is_empty() {
@@ -738,6 +921,7 @@ impl Pipeline {
             tool.replace_input(images.get_shape());
             tool.reset_input_channel_count();
         }
+        self.clear_pending_input_change();
         self.gesture_owner = None;
         self.annotation_editor = AnnotationEditor::default();
         self.tool_manager.clear_stage_input_geometries();

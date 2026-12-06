@@ -11,6 +11,7 @@ use std::{
 };
 use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, InferenceConfig};
 use strawberry_processing::threshold::AutoThresholdMethod;
+use strawberry_processing::z_stack::ZStackMethod;
 use strawberry_processing::{local_maxima::ThresholdType, morphology::MorphologyOperation};
 
 // Individual tool states
@@ -132,6 +133,12 @@ impl Default for RollingBallState {
 pub struct SobelState {
     pub threshold_value: f32,
     pub use_threshold: bool,
+    pub is_enabled: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZStackState {
+    pub method: ZStackMethod,
     pub is_enabled: bool,
 }
 
@@ -724,6 +731,7 @@ pub enum ToolState {
     ObjectSizeFilterState(ObjectSizeFilterState),
     RollingBallState(RollingBallState),
     SobelState(SobelState),
+    ZStackState(ZStackState),
     ThresholdState(ThresholdState),
     #[serde(alias = "AutomaticCounterState")]
     CounterState(CounterState),

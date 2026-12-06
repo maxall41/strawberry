@@ -103,6 +103,7 @@ impl<T: Clone + Default> PerPosition<T> {
 pub enum AnnotationGrid {
     #[default]
     Native,
+    ZProjection,
 }
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq, Serialize, Deserialize)]
