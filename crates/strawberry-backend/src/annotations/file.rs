@@ -5,16 +5,22 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use strawberry_types::{
-    AnnotationGrid, AnnotationLayerKind, AnnotationRecords, CountAnnotations, CountData,
-    ImageCollection, PerPosition, Position, PositionTraces, Shape,
+    AnnotationGrid, AnnotationLayerKind, AnnotationRecords, CountAnnotations, CountData, CountType,
+    ImageCollection, PerPosition, Position, PositionTraces, Shape, TracePath,
 };
 
 use super::super::utils::file_io::write_artifact;
 
 const FORMAT_VERSION: u32 = 1;
+
+#[derive(Deserialize)]
+struct VersionHeader {
+    version: u32,
+}
 
 #[derive(Serialize, Deserialize)]
 struct AnnotationFile {
@@ -38,6 +44,16 @@ enum LayerPayload {
     },
 }
 
+impl LayerPayload {
+    /// Return the annotation kind stored in this file payload.
+    const fn get_kind(&self) -> AnnotationLayerKind {
+        match self {
+            Self::Counts { .. } => AnnotationLayerKind::Counts,
+            Self::Traces { .. } => AnnotationLayerKind::Traces,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct CountTypeEntry {
     id: u16,
@@ -50,7 +66,11 @@ struct CountGroup {
     markers: Vec<CountData>,
 }
 
-type TracePath = Vec<Vec<(u64, u64)>>;
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct PlaneDimensions {
+    width: u32,
+    height: u32,
+}
 
 #[derive(Serialize, Deserialize)]
 struct PositionEntry<T> {
@@ -125,47 +145,10 @@ pub(super) fn save_layer(
     images: &ImageCollection,
     records: &AnnotationRecords,
 ) -> Result<()> {
-    ensure_extension(path, records.kind())?;
+    ensure_extension(path, records.get_kind())?;
     let payload = match records {
-        AnnotationRecords::Counts(counts) => {
-            let positions = counts
-                .counts
-                .iter()
-                .filter(|(_, groups)| groups.values().any(|markers| !markers.is_empty()))
-                .map(|(position, groups)| {
-                    let mut groups: Vec<_> = groups
-                        .iter()
-                        .filter(|(_, markers)| !markers.is_empty())
-                        .map(|(&type_id, markers)| CountGroup {
-                            type_id,
-                            markers: markers.clone(),
-                        })
-                        .collect();
-                    groups.sort_unstable_by_key(|group| group.type_id);
-                    PositionEntry::new(images, position, groups)
-                })
-                .collect::<Result<_>>()?;
-            let mut types: Vec<_> = counts
-                .names
-                .iter()
-                .map(|(&id, name)| CountTypeEntry {
-                    id,
-                    name: name.clone(),
-                })
-                .collect();
-            types.sort_unstable_by_key(|entry| entry.id);
-            LayerPayload::Counts { types, positions }
-        }
-        AnnotationRecords::Traces(traces) => {
-            let positions = traces
-                .iter()
-                .filter(|(_, traces)| !traces.paths.is_empty())
-                .map(|(position, traces)| {
-                    PositionEntry::new(images, position, traces.paths.clone())
-                })
-                .collect::<Result<_>>()?;
-            LayerPayload::Traces { positions }
-        }
+        AnnotationRecords::Counts(counts) => build_count_payload(counts, images)?,
+        AnnotationRecords::Traces(traces) => build_trace_payload(traces, images)?,
     };
     let document = AnnotationFile {
         version: FORMAT_VERSION,
@@ -182,20 +165,69 @@ pub(super) fn save_layer(
     })
 }
 
+/// Build the serialized count payload with deterministic type and position ordering.
+fn build_count_payload(counts: &CountAnnotations, images: &ImageCollection) -> Result<LayerPayload> {
+    let positions = counts
+        .counts
+        .iter()
+        .filter(|(_, groups)| groups.values().any(|markers| !markers.is_empty()))
+        .map(|(position, groups)| {
+            let mut groups: Vec<_> = groups
+                .iter()
+                .filter(|(_, markers)| !markers.is_empty())
+                .map(|(&type_id, markers)| CountGroup {
+                    type_id,
+                    markers: markers.clone(),
+                })
+                .collect();
+            groups.sort_unstable_by_key(|group| group.type_id);
+            PositionEntry::new(images, position, groups)
+        })
+        .collect::<Result<_>>()?;
+    let mut types: Vec<_> = counts
+        .types
+        .iter()
+        .map(|(&id, kind)| CountTypeEntry {
+            id,
+            name: kind.name.clone(),
+        })
+        .collect();
+    types.sort_unstable_by_key(|entry| entry.id);
+    Ok(LayerPayload::Counts { types, positions })
+}
+
+/// Build the serialized trace payload from all non-empty committed positions.
+fn build_trace_payload(
+    traces: &PerPosition<PositionTraces>,
+    images: &ImageCollection,
+) -> Result<LayerPayload> {
+    let positions = traces
+        .iter()
+        .filter(|(_, traces)| !traces.paths.is_empty())
+        .map(|(position, traces)| PositionEntry::new(images, position, traces.paths.clone()))
+        .collect::<Result<_>>()?;
+    Ok(LayerPayload::Traces { positions })
+}
+
 /// Parse and validate a complete file before returning any records to the editor.
 pub(super) fn load_layer(
     path: &Path,
     grid: AnnotationGrid,
     images: &ImageCollection,
 ) -> Result<LoadedLayer> {
+    let expected_kind = parse_extension_kind(path)?;
     let file = File::open(path).with_context(|| format!("Cannot open {}", path.display()))?;
-    let document: AnnotationFile =
+    let raw: Value =
         serde_json::from_reader(BufReader::new(file)).context("Invalid annotation file")?;
+    let header: VersionHeader =
+        serde_json::from_value(raw.clone()).context("Invalid annotation file")?;
     ensure!(
-        document.version == FORMAT_VERSION,
+        header.version == FORMAT_VERSION,
         "Unsupported annotation format version {}",
-        document.version
+        header.version
     );
+    let document: AnnotationFile =
+        serde_json::from_value(raw).context("Invalid annotation file")?;
     ensure!(
         document.grid == grid,
         "The saved annotations use a different grid"
@@ -204,34 +236,37 @@ pub(super) fn load_layer(
         document.extent == GridExtent::from(images.get_shape()),
         "The saved annotations use different stack dimensions"
     );
-    ensure!(!document.name.trim().is_empty(), "The layer name is empty");
+    let name = document.name.trim();
+    ensure!(!name.is_empty(), "The layer name is empty");
+    ensure!(
+        document.payload.get_kind() == expected_kind,
+        "This file contains another annotation kind"
+    );
     let records = match document.payload {
         LayerPayload::Counts { types, positions } => {
-            ensure_extension(path, AnnotationLayerKind::Counts)?;
             read_count_positions(types, positions, images)?
         }
-        LayerPayload::Traces { positions } => {
-            ensure_extension(path, AnnotationLayerKind::Traces)?;
-            read_trace_positions(positions, images)?
-        }
+        LayerPayload::Traces { positions } => read_trace_positions(positions, images)?,
     };
     Ok(LoadedLayer {
-        name: document.name,
+        name: name.to_owned(),
         records,
     })
 }
 
 /// Reconstruct count records after checking types, dimensions, and pixel bounds.
 fn read_count_positions(
-    types: Vec<CountTypeEntry>,
+    entries: Vec<CountTypeEntry>,
     positions: Vec<PositionEntry<Vec<CountGroup>>>,
     images: &ImageCollection,
 ) -> Result<AnnotationRecords> {
-    let mut names = HashMap::new();
-    for CountTypeEntry { id, name } in types {
-        ensure!(!name.trim().is_empty(), "A count type has an empty name");
+    let mut types = HashMap::new();
+    for CountTypeEntry { id, name } in entries {
+        ensure!(id != 0, "Count type IDs must be at least 1");
+        let name = name.trim();
+        ensure!(!name.is_empty(), "A count type has an empty name");
         ensure!(
-            names.insert(id, name).is_none(),
+            types.insert(id, CountType::new(name)).is_none(),
             "Duplicate count type {id}"
         );
     }
@@ -239,10 +274,16 @@ fn read_count_positions(
     let mut seen = HashSet::new();
     for entry in positions {
         let position = entry.validate(&mut seen, images)?;
+        let mut seen_types = HashSet::new();
         for group in &entry.records {
             ensure!(
-                names.contains_key(&group.type_id),
+                types.contains_key(&group.type_id),
                 "Unknown count type {}",
+                group.type_id
+            );
+            ensure!(
+                seen_types.insert(group.type_id),
+                "Duplicate count type {} at {position:?}",
                 group.type_id
             );
             ensure!(
@@ -253,19 +294,16 @@ fn read_count_positions(
                 "A count is outside the image at {position:?}"
             );
         }
-        let groups = counts.get_position_mut(position);
-        for CountGroup { type_id, markers } in entry.records {
-            ensure!(
-                groups.insert(type_id, markers).is_none(),
-                "Duplicate count type {type_id} at {position:?}"
-            );
+        if entry.records.iter().any(|group| !group.markers.is_empty()) {
+            let groups = counts.get_position_mut(position);
+            for CountGroup { type_id, markers } in entry.records {
+                if !markers.is_empty() {
+                    groups.insert(type_id, markers);
+                }
+            }
         }
     }
-    Ok(AnnotationRecords::Counts(CountAnnotations {
-        counts,
-        names,
-        visibility: HashMap::new(),
-    }))
+    Ok(AnnotationRecords::Counts(CountAnnotations { counts, types }))
 }
 
 /// Reconstruct paths while preserving segment order and checking every point.
@@ -286,12 +324,28 @@ fn read_trace_positions(
                 );
             }
         }
-        *traces.get_position_mut(position) = PositionTraces {
-            paths: entry.records,
-            current_path_segments: Vec::new(),
-        };
+        if !entry.records.is_empty() {
+            *traces.get_position_mut(position) = PositionTraces {
+                paths: entry.records,
+                current_path_segments: Vec::new(),
+            };
+        }
     }
     Ok(AnnotationRecords::Traces(traces))
+}
+
+/// Determine the expected annotation kind from the file's extension.
+fn parse_extension_kind(path: &Path) -> Result<AnnotationLayerKind> {
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        bail!("Choose a .sbcounts or .sbtraces file");
+    };
+    if extension.eq_ignore_ascii_case("sbcounts") {
+        Ok(AnnotationLayerKind::Counts)
+    } else if extension.eq_ignore_ascii_case("sbtraces") {
+        Ok(AnnotationLayerKind::Traces)
+    } else {
+        bail!("Choose a .sbcounts or .sbtraces file");
+    }
 }
 
 /// Verify the filename suffix agrees with the annotation kind.
@@ -312,11 +366,11 @@ fn ensure_extension(path: &Path, kind: AnnotationLayerKind) -> Result<()> {
 impl<T> PositionEntry<T> {
     /// Pair position records with their source plane size.
     fn new(images: &ImageCollection, position: Position, records: T) -> Result<Self> {
-        let (width, height) = get_plane_dimensions(images, position)?;
+        let dimensions = get_plane_dimensions(images, position)?;
         Ok(Self {
             position: position.into(),
-            width,
-            height,
+            width: dimensions.width,
+            height: dimensions.height,
             records,
         })
     }
@@ -329,7 +383,11 @@ impl<T> PositionEntry<T> {
             "Duplicate annotation position: {position:?}"
         );
         ensure!(
-            get_plane_dimensions(images, position)? == (self.width, self.height),
+            get_plane_dimensions(images, position)?
+                == PlaneDimensions {
+                    width: self.width,
+                    height: self.height,
+                },
             "Annotation image dimensions differ at {position:?}"
         );
         Ok(position)
@@ -342,9 +400,12 @@ impl<T> PositionEntry<T> {
 }
 
 /// Return the common pixel dimensions of the channels at a position.
-fn get_plane_dimensions(images: &ImageCollection, position: Position) -> Result<(u32, u32)> {
+fn get_plane_dimensions(images: &ImageCollection, position: Position) -> Result<PlaneDimensions> {
     images
         .get_plane(position.with_channel(0))
-        .map(|image| image.dimensions())
+        .map(|image| PlaneDimensions {
+            width: image.width(),
+            height: image.height(),
+        })
         .with_context(|| format!("Annotation position is outside the image: {position:?}"))
 }

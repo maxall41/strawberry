@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
 
@@ -7,10 +7,95 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    Coordinates, CountData, ImageCollection, InputGeometry, PerPosition, Position, PositionTraces,
-    ToolId,
-    overlay::OverlayElement,
+    Coordinates, ImageCollection, InputGeometry, Position, ToolId, overlay::OverlayElement,
 };
+
+/// A single placed or detected count marker on one plane.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountData {
+    pub position: (u64, u64),
+    pub size: u16,
+}
+
+pub type TraceSegment = Vec<(u64, u64)>;
+pub type TracePath = Vec<TraceSegment>;
+
+/// Paths traced on one position.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PositionTraces {
+    pub paths: Vec<TracePath>,
+    pub current_path_segments: Vec<TraceSegment>,
+}
+
+/// Values kept separately for each X, Y, Z, T position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerPosition<T> {
+    positions: Arc<BTreeMap<Position, Arc<T>>>,
+}
+
+impl<T> Default for PerPosition<T> {
+    /// Create an empty position-addressed collection.
+    fn default() -> Self {
+        Self {
+            positions: Arc::default(),
+        }
+    }
+}
+
+impl<T: Clone + Default> PerPosition<T> {
+    /// Return the recorded value at a specific position.
+    #[must_use]
+    pub fn get_position(&self, position: Position) -> Option<&T> {
+        self.positions.get(&position).map(Arc::as_ref)
+    }
+
+    /// Return a mutable reference to an existing position without creating an empty entry.
+    pub fn get_existing_position_mut(&mut self, position: Position) -> Option<&mut T> {
+        if !self.positions.contains_key(&position) {
+            return None;
+        }
+        Arc::make_mut(&mut self.positions)
+            .get_mut(&position)
+            .map(Arc::make_mut)
+    }
+
+    /// Return a position's value, creating an empty one if needed.
+    pub fn get_position_mut(&mut self, position: Position) -> &mut T {
+        Arc::make_mut(
+            Arc::make_mut(&mut self.positions)
+                .entry(position)
+                .or_default(),
+        )
+    }
+
+    /// Iterate over recorded positions and their values in frame-major order.
+    pub fn iter(&self) -> impl Iterator<Item = (Position, &T)> {
+        self.positions
+            .iter()
+            .map(|(&position, value)| (position, value.as_ref()))
+    }
+
+    /// Map all positions and merge records at coincident destinations in source order.
+    #[must_use]
+    pub fn map_positions(
+        &self,
+        map: impl Fn(Position) -> Position,
+        mut merge: impl FnMut(&mut T, &T),
+    ) -> Self {
+        let mut output = Self::default();
+        for (position, value) in self.iter() {
+            merge(output.get_position_mut(map(position)), value);
+        }
+        output
+    }
+
+    /// Iterate mutably over every recorded position's value.
+    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        Arc::make_mut(&mut self.positions)
+            .values_mut()
+            .map(Arc::make_mut)
+    }
+}
 
 /// The coordinate grid within one loaded collection. This changes during, for instance, z-projection.
 #[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,11 +118,36 @@ pub struct AnnotationLayerId {
     pub kind: AnnotationLayerKind,
 }
 
+/// Name and visibility state of one count type within a count layer.
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CountType {
+    pub name: String,
+    pub visible: bool,
+}
+
+impl CountType {
+    /// Create a visible count type with the given display name.
+    #[must_use]
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            visible: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CountAnnotations {
     pub counts: PerPosition<HashMap<u16, Vec<CountData>>>,
-    pub names: HashMap<u16, String>,
-    pub visibility: HashMap<u16, bool>,
+    pub types: HashMap<u16, CountType>,
+}
+
+impl CountAnnotations {
+    /// Return whether `type_id` exists and is currently visible on the canvas.
+    #[must_use]
+    pub fn is_type_visible(&self, type_id: u16) -> bool {
+        self.types.get(&type_id).is_some_and(|kind| kind.visible)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,7 +159,7 @@ pub enum AnnotationRecords {
 impl AnnotationRecords {
     /// Return the kind of data carried by this layer.
     #[must_use]
-    pub const fn kind(&self) -> AnnotationLayerKind {
+    pub const fn get_kind(&self) -> AnnotationLayerKind {
         match self {
             Self::Counts(_) => AnnotationLayerKind::Counts,
             Self::Traces(_) => AnnotationLayerKind::Traces,
@@ -57,21 +167,32 @@ impl AnnotationRecords {
     }
 }
 
+/// Mutable view of a layer's records that cannot change the layer's kind.
+pub enum AnnotationRecordsMut<'a> {
+    Counts(&'a mut CountAnnotations),
+    Traces(&'a mut PerPosition<PositionTraces>),
+}
+
 /// Annotation records contributed by one pipeline stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AnnotationLayer {
-    pub id: AnnotationLayerId,
+    producer: ToolId,
     records: Arc<AnnotationRecords>,
 }
 
 impl AnnotationLayer {
-    /// Create a generated layer from a producer's records.
+    /// Create a generated layer from a producer's shared records.
     #[must_use]
-    pub fn new(producer: ToolId, records: AnnotationRecords) -> Self {
-        let kind = records.kind();
-        Self {
-            id: AnnotationLayerId { producer, kind },
-            records: Arc::new(records),
+    pub const fn new(producer: ToolId, records: Arc<AnnotationRecords>) -> Self {
+        Self { producer, records }
+    }
+
+    /// Return this layer's identity derived from its producer and record kind.
+    #[must_use]
+    pub fn get_id(&self) -> AnnotationLayerId {
+        AnnotationLayerId {
+            producer: self.producer,
+            kind: self.records.get_kind(),
         }
     }
 
@@ -81,9 +202,12 @@ impl AnnotationLayer {
         &self.records
     }
 
-    /// Apply a downstream change to a copy of the incoming records.
-    pub fn transform(&mut self, change: impl FnOnce(&mut AnnotationRecords)) {
-        change(Arc::make_mut(&mut self.records));
+    /// Apply a downstream kind-preserving change to a copy of the incoming records.
+    pub fn transform(&mut self, change: impl FnOnce(AnnotationRecordsMut<'_>)) {
+        match Arc::make_mut(&mut self.records) {
+            AnnotationRecords::Counts(counts) => change(AnnotationRecordsMut::Counts(counts)),
+            AnnotationRecords::Traces(traces) => change(AnnotationRecordsMut::Traces(traces)),
+        }
     }
 }
 
@@ -118,19 +242,19 @@ impl PipelineData {
     pub fn map_annotations(&mut self, map: impl Fn(Position) -> Position) {
         for layer in &mut self.annotations {
             layer.transform(|records| match records {
-                AnnotationRecords::Counts(counts) => {
+                AnnotationRecordsMut::Counts(counts) => {
                     counts.counts = counts.counts.map_positions(&map, |merged, slice| {
                         for (&kind, counts) in slice {
                             merged.entry(kind).or_default().extend_from_slice(counts);
                         }
                     });
                 }
-                AnnotationRecords::Traces(traces) => {
+                AnnotationRecordsMut::Traces(traces) => {
                     *traces = traces.map_positions(&map, |merged, slice| {
                         merged.paths.extend_from_slice(&slice.paths);
-                        merged
-                            .current_path_segments
-                            .extend_from_slice(&slice.current_path_segments);
+                        if !slice.current_path_segments.is_empty() {
+                            merged.paths.push(slice.current_path_segments.clone());
+                        }
                     });
                 }
             });
@@ -140,15 +264,14 @@ impl PipelineData {
     /// Ensure every layer fits the current output Z, time, and tile extents.
     ///
     /// # Errors
-    /// Returns an error for annotations outside the output grid.
+    /// Returns an error for duplicate layer identities or annotations outside the output grid.
     pub fn validate_annotations(&self) -> Result<()> {
         let shape = self.images.get_shape();
         let mut ids = HashSet::new();
         for layer in &self.annotations {
-            ensure!(ids.insert(layer.id), "Duplicate annotation layer identity");
             ensure!(
-                layer.id.kind == layer.get_records().kind(),
-                "Annotation layer kind changed"
+                ids.insert(layer.get_id()),
+                "Duplicate annotation layer identity"
             );
             let in_bounds = match layer.get_records() {
                 AnnotationRecords::Counts(counts) => counts
@@ -179,11 +302,63 @@ pub enum AnnotationLayerKey {
     Generated(AnnotationLayerId),
 }
 
+/// A manual layer identity and revision referenced by a mutating command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ManualLayerTarget {
+    pub id: ManualLayerId,
+    pub revision: u64,
+}
+
+/// A generated layer identity and revision referenced by a conversion command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GeneratedLayerTarget {
+    pub id: AnnotationLayerId,
+    pub revision: u64,
+}
+
 /// The layer and revision referenced by a panel command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct AnnotationLayerTarget {
-    pub layer: AnnotationLayerKey,
-    pub revision: u64,
+pub enum AnnotationLayerTarget {
+    Manual(ManualLayerTarget),
+    Generated(GeneratedLayerTarget),
+}
+
+impl AnnotationLayerTarget {
+    /// Return the layer key identifying this target without its revision.
+    #[must_use]
+    pub const fn get_key(self) -> AnnotationLayerKey {
+        match self {
+            Self::Manual(target) => AnnotationLayerKey::Manual(target.id),
+            Self::Generated(target) => AnnotationLayerKey::Generated(target.id),
+        }
+    }
+
+    /// Return the revision captured for this layer target.
+    #[must_use]
+    pub const fn get_revision(self) -> u64 {
+        match self {
+            Self::Manual(target) => target.revision,
+            Self::Generated(target) => target.revision,
+        }
+    }
+
+    /// Return the manual target when this layer is editable.
+    #[must_use]
+    pub const fn as_manual(self) -> Option<ManualLayerTarget> {
+        match self {
+            Self::Manual(target) => Some(target),
+            Self::Generated(_) => None,
+        }
+    }
+
+    /// Return the generated target when this layer is pipeline-generated.
+    #[must_use]
+    pub const fn as_generated(self) -> Option<GeneratedLayerTarget> {
+        match self {
+            Self::Manual(_) => None,
+            Self::Generated(target) => Some(target),
+        }
+    }
 }
 
 /// The manual tool that currently receives canvas input.
@@ -198,7 +373,7 @@ pub enum ManualAnnotationTool {
 impl ManualAnnotationTool {
     /// Return the kind of annotation layer this tool edits.
     #[must_use]
-    pub const fn kind(self) -> AnnotationLayerKind {
+    pub const fn get_kind(self) -> AnnotationLayerKind {
         match self {
             Self::PlaceCount | Self::DeleteCount | Self::LassoCounts => AnnotationLayerKind::Counts,
             Self::SmartTrace => AnnotationLayerKind::Traces,
@@ -252,12 +427,18 @@ pub enum AnnotationDetails {
     Traces(PositionTraces),
 }
 
+/// The selected layer paired with its current-plane details.
+#[derive(Clone, Debug)]
+pub struct SelectedAnnotationLayer {
+    pub target: AnnotationLayerTarget,
+    pub details: AnnotationDetails,
+}
+
 /// Annotation data displayed alongside the current frame.
 #[derive(Clone, Debug, Default)]
 pub struct AnnotationSnapshot {
     pub layers: Vec<AnnotationLayerSummary>,
-    pub selected: Option<AnnotationLayerTarget>,
-    pub details: Option<AnnotationDetails>,
+    pub selected: Option<SelectedAnnotationLayer>,
     pub mode: Option<ManualAnnotationTool>,
     pub load_confirmation: Option<AnnotationLoadConfirmation>,
     pub overlays: Vec<OverlayElement>,

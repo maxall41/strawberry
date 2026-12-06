@@ -3,6 +3,7 @@ use crate::{
     gui::{
         Button, ButtonVariant, ToggleButton,
         icon::Icon,
+        text_buffer::{InlineKeyOutcome, InlineTextBuffer},
         theme,
         value_control::{ValueControl, ValueControlConfig, ValueControlEvent},
     },
@@ -154,8 +155,7 @@ pub struct AutomaticSegmentationView {
     show_annotations: bool,
     annotations_scroll: gpui::ScrollHandle,
     classes_scroll: gpui::ScrollHandle,
-    class_edit: Option<(ClassId, bool, String)>,
-    class_edit_select_all: bool,
+    class_edit: Option<(ClassId, bool, InlineTextBuffer)>,
     class_focus: tool_panel::ListFocus<ClassId>,
     stroke_focus: tool_panel::ListFocus<StrokeId>,
     output_class_focus: tool_panel::ListFocus<ClassId>,
@@ -198,7 +198,6 @@ impl AutomaticSegmentationView {
             annotations_scroll: gpui::ScrollHandle::new(),
             classes_scroll: gpui::ScrollHandle::new(),
             class_edit: None,
-            class_edit_select_all: false,
             class_focus: tool_panel::ListFocus::new(),
             stroke_focus: tool_panel::ListFocus::new(),
             output_class_focus: tool_panel::ListFocus::new(),
@@ -264,26 +263,32 @@ impl AutomaticSegmentationView {
         let Some((id, color, draft)) = &self.class_edit else {
             return;
         };
+        let value = draft.get_text();
         let message = if *color {
-            let text = draft.trim().trim_start_matches('#');
+            let text = value.trim().trim_start_matches('#');
             if text.len() != 6 {
                 return;
             }
-            let Ok(value) = u32::from_str_radix(text, 16) else {
+            let Ok(parsed) = u32::from_str_radix(text, 16) else {
                 return;
             };
-            AutomaticSegmentationMessage::SetClassColor(*id, RgbColor::from_hex(value))
+            AutomaticSegmentationMessage::SetClassColor(*id, RgbColor::from_hex(parsed))
         } else {
-            if draft.trim().is_empty() {
+            if value.trim().is_empty() {
                 return;
             }
-            AutomaticSegmentationMessage::RenameClass(*id, draft.clone())
+            AutomaticSegmentationMessage::RenameClass(*id, value.to_owned())
         };
         self.send(message);
         self.class_edit = None;
     }
     /// Build the inline editor for a class name or color.
-    fn class_edit_field(&self, draft: &str, cx: &Context<Self>) -> gpui::Stateful<gpui::Div> {
+    fn class_edit_field(
+        &self,
+        draft: &InlineTextBuffer,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let parts = draft.split_for_display();
         div()
             .id("class-editor")
             .track_focus(&self.base.focus_handle)
@@ -303,17 +308,20 @@ impl AutomaticSegmentationView {
             .text_sm()
             .child(
                 div()
-                    .truncate()
-                    .when(self.class_edit_select_all, |el| el.bg(theme::ACCENT))
-                    .child(draft.to_owned()),
-            )
-            .child(
-                div()
                     .flex_none()
-                    .w(gpui::px(1.))
-                    .h(gpui::px(14.))
-                    .bg(theme::TEXT),
+                    .when(parts.all_selected, |el| el.bg(theme::ACCENT))
+                    .child(parts.before.to_owned()),
             )
+            .when(!parts.all_selected, |el| {
+                el.child(
+                    div()
+                        .flex_none()
+                        .w(gpui::px(1.))
+                        .h(gpui::px(14.))
+                        .bg(theme::TEXT),
+                )
+            })
+            .child(div().flex_none().child(parts.after.to_owned()))
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -322,49 +330,15 @@ impl AutomaticSegmentationView {
                 }),
             )
             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
                 let Some((_, _, draft)) = &mut this.class_edit else {
                     return;
                 };
-                match event.keystroke.key.as_str() {
-                    "escape" => {
-                        this.class_edit = None;
-                    }
-                    "enter" => {
-                        this.commit_class_edit();
-                    }
-                    "a" if event.keystroke.modifiers.platform => {
-                        this.class_edit_select_all = true;
-                    }
-                    "v" if event.keystroke.modifiers.platform => {
-                        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                            if this.class_edit_select_all {
-                                draft.clear();
-                            }
-                            this.class_edit_select_all = false;
-                            draft.push_str(text.lines().next().unwrap_or_default());
-                        }
-                    }
-                    "backspace" => {
-                        if event.keystroke.modifiers.platform || this.class_edit_select_all {
-                            draft.clear();
-                        } else {
-                            draft.pop();
-                        }
-                        this.class_edit_select_all = false;
-                    }
-                    _ if event.keystroke.modifiers.platform
-                        || event.keystroke.modifiers.control => {}
-                    _ => {
-                        if let Some(text) = &event.keystroke.key_char
-                            && !text.chars().any(char::is_control)
-                        {
-                            if this.class_edit_select_all {
-                                draft.clear();
-                            }
-                            this.class_edit_select_all = false;
-                            draft.push_str(text);
-                        }
-                    }
+                match draft.apply_keystroke(&event.keystroke, clipboard.as_deref()) {
+                    InlineKeyOutcome::Handled => {}
+                    InlineKeyOutcome::Submit => this.commit_class_edit(),
+                    InlineKeyOutcome::Cancel => this.class_edit = None,
+                    InlineKeyOutcome::Ignored => return,
                 }
                 cx.stop_propagation();
                 cx.notify();
@@ -506,8 +480,8 @@ impl AutomaticSegmentationView {
                                         return;
                                     }
                                     cx.stop_propagation();
-                                    this.class_edit = Some((id, false, name.clone()));
-                                    this.class_edit_select_all = true;
+                                    this.class_edit =
+                                        Some((id, false, InlineTextBuffer::new_selected(name.clone())));
                                     this.base.focus_handle.focus(window, cx);
                                     cx.notify();
                                 },
@@ -542,8 +516,11 @@ impl AutomaticSegmentationView {
                                     .bg(class_color(class)),
                             )
                             .on_click(cx.listener(move |this, _, window, cx| {
-                                this.class_edit = Some((id, true, format!("{:06X}", color.hex())));
-                                this.class_edit_select_all = true;
+                                this.class_edit = Some((
+                                    id,
+                                    true,
+                                    InlineTextBuffer::new_selected(format!("{:06X}", color.hex())),
+                                ));
                                 this.base.focus_handle.focus(window, cx);
                                 cx.notify();
                             })),

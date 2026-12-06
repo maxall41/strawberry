@@ -8,9 +8,9 @@ use strawberry_processing::threshold::AutoThresholdMethod;
 use super::{
     AnnotationKind, AnnotationLayerKey, AnnotationLayerKind, AnnotationLayerTarget,
     AnnotationLoadConfirmation, AnnotationSnapshot, BackendToolType, BrushRadius, CanvasTarget,
-    ClassId, Coordinates, DatasetImportMode, ExportScope, ImageArrangement, InputGeometry,
-    ManualAnnotationTool, ObjectSizeFilterMode, RgbColor, SegmentationOutputMode, StrokeId,
-    ToolState,
+    ClassId, Coordinates, DatasetImportMode, ExportScope, GeneratedLayerTarget, ImageArrangement,
+    InputGeometry, ManualAnnotationTool, ManualLayerTarget, ObjectSizeFilterMode, RgbColor,
+    SegmentationOutputMode, StrokeId, ToolState,
 };
 
 /// The displayed output plane.
@@ -25,6 +25,20 @@ pub struct OutputFrame {
     pub annotations: Arc<AnnotationSnapshot>,
     pub segmentation_labeling: bool,
     pub is_current: bool,
+}
+
+impl OutputFrame {
+    /// Build the canvas target corresponding to this displayed frame.
+    #[must_use]
+    pub const fn get_canvas_target(&self) -> CanvasTarget {
+        CanvasTarget {
+            load_generation: self.load_generation,
+            grid: self.geometry.grid,
+            coordinates: self.coordinates,
+            process_revision: self.process_revision,
+            annotation_input_revision: self.annotation_input_revision,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -157,14 +171,14 @@ pub enum AnnotationCommand {
     CreateLayer(AnnotationLayerKind),
     SelectLayer(AnnotationLayerKey),
     RenameLayer {
-        target: AnnotationLayerTarget,
+        target: ManualLayerTarget,
         name: String,
     },
     DeleteLayer {
-        target: AnnotationLayerTarget,
+        target: ManualLayerTarget,
     },
     ToggleVisibility(AnnotationLayerKey),
-    ConvertToManual(AnnotationLayerTarget),
+    ConvertToManual(GeneratedLayerTarget),
     Edit {
         target: AnnotationLayerTarget,
         edit: AnnotationEdit,
@@ -176,7 +190,6 @@ pub enum AnnotationCommand {
     },
     Load {
         path: PathBuf,
-        kind: AnnotationLayerKind,
     },
 }
 

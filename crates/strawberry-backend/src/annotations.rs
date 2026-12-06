@@ -4,18 +4,27 @@ use std::{
     path::Path,
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use indexmap::IndexMap;
 use strawberry_types::{
     AnnotationCommand, AnnotationGrid, AnnotationLayer, AnnotationLayerId, AnnotationLayerKey,
     AnnotationLayerKind, AnnotationLayerTarget, AnnotationLoadConfirmation, AnnotationRecords,
-    CanvasTarget, CountAnnotations, DraftResolution, ImageCollection, ManualAnnotationTool,
-    ManualLayerId, PerPosition, Position, PositionTraces, ToolId, ToolInput,
+    CanvasTarget, CountAnnotations, CountType, DraftResolution, GeneratedLayerTarget,
+    ImageCollection, ManualAnnotationTool, ManualLayerId, ManualLayerTarget, PerPosition, Position,
+    PositionTraces, ToolId, ToolInput,
 };
 
 mod editor;
 mod file;
+mod fitting;
 mod presentation;
+
+/// An image-space pixel coordinate returned for viewer centering.
+#[derive(Clone, Copy)]
+pub struct ImagePoint {
+    pub(super) x: u64,
+    pub(super) y: u64,
+}
 
 pub struct AnnotationContext {
     pub(super) target: CanvasTarget,
@@ -30,7 +39,7 @@ impl AnnotationContext {
     fn get_generated(&self, id: AnnotationLayerId) -> Result<&AnnotationLayer> {
         self.generated
             .iter()
-            .find(|layer| layer.id == id)
+            .find(|layer| layer.get_id() == id)
             .context("This generated layer is no longer available")
     }
 
@@ -43,18 +52,18 @@ impl AnnotationContext {
     }
 
     /// Return the annotation position shared by all channels on this plane.
-    const fn position(&self) -> Position {
+    const fn get_position(&self) -> Position {
         self.target.coordinates.position()
     }
 
     /// Verify that the current plane contains the given pixel.
-    fn ensure_point(&self, (x, y): (u64, u64)) -> Result<()> {
+    fn ensure_point_in_bounds(&self, point: ImagePoint) -> Result<()> {
         let image = self
             .images
             .get_plane(self.target.coordinates)
             .context("No image available for annotations")?;
         ensure!(
-            x < u64::from(image.width()) && y < u64::from(image.height()),
+            point.x < u64::from(image.width()) && point.y < u64::from(image.height()),
             "The selected pixel is outside the image"
         );
         Ok(())
@@ -90,6 +99,22 @@ struct Lasso {
     points: Vec<(u64, u64)>,
 }
 
+/// Mutually exclusive in-progress manual canvas interaction state.
+enum ActiveInput {
+    TraceAnchor(TraceAnchor),
+    Lasso(Lasso),
+}
+
+impl ActiveInput {
+    /// Return the manual layer currently referenced by this in-progress input.
+    const fn get_layer(&self) -> ManualLayerId {
+        match self {
+            Self::TraceAnchor(anchor) => anchor.layer,
+            Self::Lasso(lasso) => lasso.layer,
+        }
+    }
+}
+
 /// Owns manual annotations and the viewer state for manual and generated layers.
 #[derive(Default)]
 pub struct AnnotationEditor {
@@ -99,8 +124,7 @@ pub struct AnnotationEditor {
     last_targets: HashMap<(AnnotationGrid, AnnotationLayerKind), ManualLayerId>,
     selected_types: HashMap<AnnotationLayerKey, u16>,
     mode: Option<ManualAnnotationTool>,
-    first_point: Option<TraceAnchor>,
-    lasso: Option<Lasso>,
+    active_input: Option<ActiveInput>,
     review: Option<CountReview>,
     next_id: u64,
     manual_revision: u64,
@@ -109,19 +133,18 @@ pub struct AnnotationEditor {
 
 impl AnnotationEditor {
     /// Return the current canvas tool.
-    pub(super) const fn mode(&self) -> Option<ManualAnnotationTool> {
+    pub(super) const fn get_mode(&self) -> Option<ManualAnnotationTool> {
         self.mode
     }
 
     /// Identify the editing tool and target used to interpret queued canvas input.
-    pub(super) const fn input_revision(&self) -> u64 {
+    pub(super) const fn get_input_revision(&self) -> u64 {
         self.input_revision
     }
 
     /// Cancel unfinished input while preserving completed draft segments.
     pub(super) fn cancel_input(&mut self) {
-        self.first_point = None;
-        self.lasso = None;
+        self.active_input = None;
         self.input_revision = self.input_revision.wrapping_add(1);
     }
 
@@ -132,7 +155,10 @@ impl AnnotationEditor {
     }
 
     /// Identify the manual records that would be discarded by a new image load.
-    pub(super) fn load_confirmation(&self, generation: u64) -> Option<AnnotationLoadConfirmation> {
+    pub(super) fn get_load_confirmation(
+        &self,
+        generation: u64,
+    ) -> Option<AnnotationLoadConfirmation> {
         self.layers
             .values()
             .any(|layer| has_records(&layer.records) || has_drafts(&layer.records))
@@ -149,20 +175,20 @@ impl AnnotationEditor {
         context: &AnnotationContext,
     ) -> Result<()> {
         match *input {
-            ToolInput::HandleClick(x, y) => self.click(context, x, y),
-            ToolInput::InteractionStart(x, y) => self.start_gesture(context, x, y),
-            ToolInput::InteractionMove(x, y) => self.move_gesture(context, x, y),
+            ToolInput::HandleClick(x, y) => self.handle_click(context, ImagePoint { x, y }),
+            ToolInput::InteractionStart(x, y) => self.start_gesture(context, ImagePoint { x, y }),
+            ToolInput::InteractionMove(x, y) => self.move_gesture(context, ImagePoint { x, y }),
             ToolInput::InteractionEnd => self.end_gesture(context),
             ToolInput::Message(_) => Ok(()),
         }
     }
 
     /// Apply one panel command and optionally return a pixel to center for review.
-    pub(super) fn handle(
+    pub(super) fn handle_command(
         &mut self,
         command: AnnotationCommand,
         context: &AnnotationContext,
-    ) -> Result<Option<(u64, u64)>> {
+    ) -> Result<Option<ImagePoint>> {
         match command {
             AnnotationCommand::SetMode(mode) => self.set_mode(mode, context.target.grid),
             AnnotationCommand::CreateLayer(kind) => {
@@ -174,8 +200,11 @@ impl AnnotationEditor {
                 let id = self.verify_manual(target, context.target.grid)?;
                 let name = name.trim();
                 ensure!(!name.is_empty(), "Enter a layer name");
-                name.clone_into(&mut self.get_manual_mut(id)?.name);
-                self.mark_changed(id)?;
+                let layer = self.get_manual_mut(id)?;
+                if layer.name != name {
+                    name.clone_into(&mut layer.name);
+                    self.mark_changed(id)?;
+                }
             }
             AnnotationCommand::DeleteLayer { target } => {
                 let id = self.verify_manual(target, context.target.grid)?;
@@ -190,9 +219,9 @@ impl AnnotationEditor {
                 target,
                 path,
                 drafts,
-            } => self.save(target, &path, drafts, context)?,
-            AnnotationCommand::Load { path, kind } => {
-                self.load(&path, kind, context)?;
+            } => self.save_layer(target, &path, drafts, context)?,
+            AnnotationCommand::Load { path } => {
+                self.load_layer(&path, context)?;
             }
         }
         Ok(None)
@@ -203,11 +232,15 @@ impl AnnotationEditor {
         self.cancel_input();
         self.mode = mode;
         if let Some(mode) = mode
-            && let Some(id) = self.get_last_target(grid, mode.kind())
+            && let Some(id) = self.get_last_target(grid, mode.get_kind())
             && let Some(layer) = self.layers.get_mut(&id)
         {
             layer.visible = true;
-            self.selection.insert(grid, AnnotationLayerKey::Manual(id));
+            let key = AnnotationLayerKey::Manual(id);
+            self.last_targets.insert((grid, mode.get_kind()), id);
+            if self.selection.insert(grid, key) != Some(key) {
+                self.review = None;
+            }
         }
     }
 
@@ -221,10 +254,10 @@ impl AnnotationEditor {
         let compatible = match key {
             AnnotationLayerKey::Manual(id) => {
                 let layer = self.get_manual(id, grid)?;
-                let kind = layer.records.kind();
+                let kind = layer.records.get_kind();
                 let visible = layer.visible;
                 self.last_targets.insert((grid, kind), id);
-                self.mode.is_none_or(|mode| mode.kind() == kind && visible)
+                self.mode.is_none_or(|mode| mode.get_kind() == kind && visible)
             }
             AnnotationLayerKey::Generated(id) => {
                 context.get_generated(id)?;
@@ -233,7 +266,9 @@ impl AnnotationEditor {
         };
         let previous = self.selection.insert(grid, key);
         if !compatible {
-            self.clear_mode();
+            if self.mode.is_some() || self.active_input.is_some() {
+                self.clear_mode();
+            }
         } else if previous != Some(key) {
             self.cancel_input();
         }
@@ -243,19 +278,30 @@ impl AnnotationEditor {
         Ok(())
     }
 
-    /// Find the last editing layer of this kind, with a fallback to the newest layer.
+    /// Find the last editing layer of this kind, matching the panel's fallback selection order.
     fn get_last_target(
         &self,
         grid: AnnotationGrid,
         kind: AnnotationLayerKind,
     ) -> Option<ManualLayerId> {
-        self.last_targets.get(&(grid, kind)).copied().or_else(|| {
-            self.layers
-                .iter()
-                .rev()
-                .find(|(_, layer)| layer.grid == grid && layer.records.kind() == kind)
-                .map(|(&id, _)| id)
-        })
+        self.last_targets
+            .get(&(grid, kind))
+            .copied()
+            .or_else(|| {
+                let AnnotationLayerKey::Manual(id) = self.selection.get(&grid).copied()? else {
+                    return None;
+                };
+                self.layers
+                    .get(&id)
+                    .filter(|layer| layer.grid == grid && layer.records.get_kind() == kind)
+                    .map(|_| id)
+            })
+            .or_else(|| {
+                self.layers
+                    .iter()
+                    .find(|(_, layer)| layer.grid == grid && layer.records.get_kind() == kind)
+                    .map(|(&id, _)| id)
+            })
     }
 
     /// Return the active layer, revealing it and creating one when placement needs it.
@@ -271,7 +317,10 @@ impl AnnotationEditor {
         };
         self.get_manual_mut(id)?.visible = true;
         self.last_targets.insert((grid, kind), id);
-        self.selection.insert(grid, AnnotationLayerKey::Manual(id));
+        let key = AnnotationLayerKey::Manual(id);
+        if self.selection.insert(grid, key) != Some(key) {
+            self.review = None;
+        }
         Ok(id)
     }
 
@@ -285,9 +334,8 @@ impl AnnotationEditor {
             AnnotationLayerKind::Counts => (
                 "Manual counts",
                 AnnotationRecords::Counts(CountAnnotations {
-                    names: HashMap::from([(1, "Type 1".to_owned())]),
+                    types: HashMap::from([(1, CountType::new("Type 1"))]),
                     counts: PerPosition::default(),
-                    visibility: HashMap::new(),
                 }),
             ),
             AnnotationLayerKind::Traces => (
@@ -340,16 +388,39 @@ impl AnnotationEditor {
         Ok(id)
     }
 
-    /// Remove one manual layer and forget references to it.
+    /// Remove one manual layer and forget all references to it.
     fn remove_layer(&mut self, id: ManualLayerId) -> Result<()> {
+        let kind = self
+            .layers
+            .get(&id)
+            .map(|layer| (layer.grid, layer.records.get_kind()));
+        let was_active_target = kind.is_some_and(|(grid, kind)| {
+            self.mode.is_some_and(|mode| mode.get_kind() == kind)
+                && self.get_last_target(grid, kind) == Some(id)
+        });
         let layer = self
             .layers
             .shift_remove(&id)
             .context("This manual layer is no longer available")?;
         let key = AnnotationLayerKey::Manual(id);
-        if self.selection.get(&layer.grid) == Some(&key) {
+        let was_selected = self.selection.get(&layer.grid) == Some(&key);
+        if was_selected {
             self.selection.remove(&layer.grid);
+        }
+        if was_selected || was_active_target {
             self.clear_mode();
+        } else if self
+            .active_input
+            .as_ref()
+            .is_some_and(|input| input.get_layer() == id)
+        {
+            self.cancel_input();
+        }
+        if was_selected
+            || self
+                .review
+                .is_some_and(|review| review.layer.get_key() == key)
+        {
             self.review = None;
         }
         self.last_targets.retain(|_, target| *target != id);
@@ -381,20 +452,29 @@ impl AnnotationEditor {
             .context("This manual layer was deleted")
     }
 
-    /// Resolve a mutating target and reject generated or stale records.
+    /// Resolve a mutating manual target and reject stale revisions.
     fn verify_manual(
+        &self,
+        target: ManualLayerTarget,
+        grid: AnnotationGrid,
+    ) -> Result<ManualLayerId> {
+        ensure!(
+            self.get_manual(target.id, grid)?.revision == target.revision,
+            "Annotations changed. Select the record again"
+        );
+        Ok(target.id)
+    }
+
+    /// Resolve a general target when a command requires an editable manual layer.
+    fn verify_manual_target(
         &self,
         target: AnnotationLayerTarget,
         grid: AnnotationGrid,
     ) -> Result<ManualLayerId> {
-        let AnnotationLayerKey::Manual(id) = target.layer else {
-            anyhow::bail!("Select a manual layer to edit its annotations");
+        let Some(manual) = target.as_manual() else {
+            bail!("Select a manual layer to edit its annotations");
         };
-        ensure!(
-            self.get_manual(id, grid)?.revision == target.revision,
-            "Annotations changed. Select the record again"
-        );
-        Ok(id)
+        self.verify_manual(manual, grid)
     }
 
     /// Resolve one layer revision from the current annotation presentation.
@@ -403,23 +483,23 @@ impl AnnotationEditor {
         target: AnnotationLayerTarget,
         context: &'a AnnotationContext,
     ) -> Result<(&'a str, &'a AnnotationRecords)> {
-        match target.layer {
-            AnnotationLayerKey::Manual(id) => {
-                let layer = self.get_manual(id, context.target.grid)?;
+        match target {
+            AnnotationLayerTarget::Manual(target) => {
+                let layer = self.get_manual(target.id, context.target.grid)?;
                 ensure!(
                     layer.revision == target.revision,
                     "Annotations changed. Select the layer again"
                 );
                 Ok((&layer.name, &layer.records))
             }
-            AnnotationLayerKey::Generated(id) => {
+            AnnotationLayerTarget::Generated(target) => {
                 ensure!(
                     context.target.process_revision == target.revision,
                     "Generated annotations changed. Select the layer again"
                 );
                 Ok((
-                    context.get_generated_name(id),
-                    context.get_generated(id)?.get_records(),
+                    context.get_generated_name(target.id),
+                    context.get_generated(target.id)?.get_records(),
                 ))
             }
         }
@@ -436,10 +516,10 @@ impl AnnotationEditor {
                 let grid = context.target.grid;
                 let layer = self.get_manual(id, grid)?;
                 let visible = !layer.visible;
-                let kind = layer.records.kind();
+                let kind = layer.records.get_kind();
                 self.get_manual_mut(id)?.visible = visible;
                 if !visible
-                    && self.mode.is_some_and(|mode| mode.kind() == kind)
+                    && self.mode.is_some_and(|mode| mode.get_kind() == kind)
                     && self.get_last_target(grid, kind) == Some(id)
                 {
                     self.clear_mode();
@@ -458,59 +538,48 @@ impl AnnotationEditor {
     /// Create an independent editable copy of a current generated result.
     fn convert_to_manual(
         &mut self,
-        target: AnnotationLayerTarget,
+        target: GeneratedLayerTarget,
         context: &AnnotationContext,
     ) -> Result<()> {
-        let AnnotationLayerKey::Generated(source) = target.layer else {
-            anyhow::bail!("Select a generated layer to convert");
-        };
         ensure!(
             context.is_current,
             "No current generated annotations to convert"
         );
-        let (name, records) = self.get_records(target, context)?;
+        let (name, records) =
+            self.get_records(AnnotationLayerTarget::Generated(target), context)?;
         let name = self.get_available_name(&format!("{name} (manual)"), context.target.grid);
         let records = records.clone();
         let copy = self.add_layer(name, context.target.grid, records)?;
         self.select_layer(AnnotationLayerKey::Manual(copy), context)?;
-        self.hidden_generated.insert(source);
+        self.hidden_generated.insert(target.id);
         Ok(())
     }
 
     /// Load and validate a file, then add it alongside the current manual layers.
-    fn load(
-        &mut self,
-        path: &Path,
-        kind: AnnotationLayerKind,
-        context: &AnnotationContext,
-    ) -> Result<()> {
+    fn load_layer(&mut self, path: &Path, context: &AnnotationContext) -> Result<()> {
         let imported = file::load_layer(path, context.target.grid, &context.images)?;
-        ensure!(
-            imported.records.kind() == kind,
-            "This file contains another annotation kind"
-        );
         let name = self.get_available_name(&imported.name, context.target.grid);
         let id = self.add_layer(name, context.target.grid, imported.records)?;
         self.select_layer(AnnotationLayerKey::Manual(id), context)
     }
 
     /// Save one revision, applying any draft resolution only after the write succeeds.
-    fn save(
+    fn save_layer(
         &mut self,
         target: AnnotationLayerTarget,
         path: &Path,
         drafts: DraftResolution,
         context: &AnnotationContext,
     ) -> Result<()> {
-        if matches!(target.layer, AnnotationLayerKey::Generated(_)) {
+        if matches!(target, AnnotationLayerTarget::Generated(_)) {
             ensure!(
                 context.is_current,
                 "No current generated annotations to save"
             );
         }
         let (name, source) = self.get_records(target, context)?;
-        if let (AnnotationLayerKey::Manual(id), AnnotationRecords::Traces(traces)) =
-            (target.layer, source)
+        if let (AnnotationLayerTarget::Manual(manual), AnnotationRecords::Traces(traces)) =
+            (target, source)
             && has_drafts(source)
         {
             ensure!(
@@ -527,8 +596,9 @@ impl AnnotationEditor {
             }
             let records = AnnotationRecords::Traces(resolved);
             file::save_layer(path, name, context.target.grid, &context.images, &records)?;
-            self.get_manual_mut(id)?.records = records;
-            self.mark_changed(id)?;
+            self.get_manual_mut(manual.id)?.records = records;
+            self.cancel_input();
+            self.mark_changed(manual.id)?;
         } else {
             file::save_layer(path, name, context.target.grid, &context.images, source)?;
         }
@@ -560,10 +630,12 @@ fn has_drafts(records: &AnnotationRecords) -> bool {
 }
 
 /// Group completed draft segments at one position into a committed path.
-fn commit_path(traces: &mut PositionTraces) {
-    if !traces.current_path_segments.is_empty() {
-        traces
-            .paths
-            .push(mem::take(&mut traces.current_path_segments));
+fn commit_path(traces: &mut PositionTraces) -> bool {
+    if traces.current_path_segments.is_empty() {
+        return false;
     }
+    traces
+        .paths
+        .push(mem::take(&mut traces.current_path_segments));
+    true
 }

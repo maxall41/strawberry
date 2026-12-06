@@ -47,7 +47,7 @@ impl Icon {
 
     /// Create the count placement icon.
     pub fn place_count() -> Self {
-        Self::from_asset("map-pin.svg")
+        Self::from_asset("map_pin.svg")
     }
 
     /// Create the single-count deletion icon.

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use strawberry_processing::GpuImageProcessor;
 use strawberry_types::{
     CacheSlot, ChannelCaching, ChannelSet, FrontendMessage, ImageCollection, InputGeometry,
@@ -36,12 +36,13 @@ impl ProcessingPass {
         tool: &ToolInstance,
         output: Option<StageOutput>,
     ) -> Result<()> {
+        let Some(output) = output else {
+            return Ok(());
+        };
         let geometry = self.data.get_geometry();
-        if let Some(output) = output {
-            self.stage_geometries.insert(id, geometry);
-            self.data.images = output.images;
-            tool.process_annotations(&mut self.data, id, geometry.shape, output.derived.as_deref());
-        }
+        self.stage_geometries.insert(id, geometry);
+        self.data.images = output.images;
+        tool.process_annotations(&mut self.data, id, geometry, output.derived);
         self.data.validate_annotations()
     }
 }
@@ -360,6 +361,10 @@ impl ToolInstance {
                 images,
                 caching: ChannelCaching::Separately,
             } => {
+                ensure!(
+                    output.derived.is_none(),
+                    "Per-channel stages cannot emit derived annotations"
+                );
                 // Each entry keeps the planes merged into this pass's output, so the next pass
                 // restores the same planes and downstream caches still match them.
                 for (lane, channel) in channels.iter().enumerate() {

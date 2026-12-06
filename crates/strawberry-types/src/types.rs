@@ -2,8 +2,8 @@ use core::fmt;
 use std::{collections::HashMap, sync::Arc};
 
 use super::{
-    AnnotationGrid, AnnotationRecords, ChannelCaching, ChannelHandling, ImageCollection, Position,
-    Shape, ToolChannels,
+    AnnotationGrid, AnnotationRecords, ChannelCaching, ChannelHandling, ImageCollection,
+    PipelineObjectMessage, Position, Shape, ToolChannels,
 };
 
 /// Coalesces processing requests at the earliest requested tool index.
@@ -92,6 +92,51 @@ impl BackendToolType {
             | Self::Watershed => ChannelHandling::Selected(ChannelCaching::Separately),
         }
     }
+
+    /// Return the serialized pipeline-archive state tag for this tool kind.
+    #[must_use]
+    pub const fn get_state_tag(&self) -> &'static str {
+        match self {
+            Self::AutomaticSegmentation => "AutomaticSegmentationState",
+            Self::Compositor => "CompositorState",
+            Self::Counter => "CounterState",
+            Self::Contrast => "ContrastState",
+            Self::DifferenceOfGaussians => "DifferenceOfGaussiansState",
+            Self::GaussianBlur => "GaussianBlurState",
+            Self::Grayscale => "GrayscaleState",
+            Self::LocalMaxima => "LocalMaximaState",
+            Self::Morphology => "MorphologyState",
+            Self::ObjectSizeFilter => "ObjectSizeFilterState",
+            Self::RollingBall => "RollingBallState",
+            Self::Sobel => "SobelState",
+            Self::Threshold => "ThresholdState",
+            Self::Watershed => "WatershedState",
+            Self::Decomposer => "DecomposerState",
+        }
+    }
+
+    /// Resolve a serialized pipeline-archive state tag into its tool kind.
+    #[must_use]
+    pub fn from_state_tag(tag: &str) -> Option<Self> {
+        match tag {
+            "AutomaticSegmentationState" => Some(Self::AutomaticSegmentation),
+            "CompositorState" => Some(Self::Compositor),
+            "ContrastState" => Some(Self::Contrast),
+            "CounterState" | "AutomaticCounterState" => Some(Self::Counter),
+            "DecomposerState" => Some(Self::Decomposer),
+            "DifferenceOfGaussiansState" => Some(Self::DifferenceOfGaussians),
+            "GaussianBlurState" => Some(Self::GaussianBlur),
+            "GrayscaleState" => Some(Self::Grayscale),
+            "LocalMaximaState" => Some(Self::LocalMaxima),
+            "MorphologyState" => Some(Self::Morphology),
+            "ObjectSizeFilterState" => Some(Self::ObjectSizeFilter),
+            "RollingBallState" => Some(Self::RollingBall),
+            "SobelState" => Some(Self::Sobel),
+            "ThresholdState" => Some(Self::Threshold),
+            "WatershedState" => Some(Self::Watershed),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for BackendToolType {
@@ -157,7 +202,7 @@ pub enum ExportScope {
 
 #[derive(Debug, Clone)]
 pub enum ToolInput {
-    Message(super::PipelineObjectMessage),
+    Message(PipelineObjectMessage),
     HandleClick(u64, u64),
     InteractionStart(u64, u64),
     InteractionMove(u64, u64),

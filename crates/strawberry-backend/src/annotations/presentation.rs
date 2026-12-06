@@ -1,63 +1,76 @@
 use num_traits::ToPrimitive;
 use strawberry_types::{
-    AnnotationDetails, AnnotationLayerKey, AnnotationLayerSummary, AnnotationLayerTarget,
-    AnnotationRecords, AnnotationSnapshot, CountTypeSummary, Position, RgbaColor,
-    get_count_type_color,
+    AnnotationDetails, AnnotationLayerSummary, AnnotationLayerTarget, AnnotationRecords,
+    AnnotationSnapshot, CountTypeSummary, GeneratedLayerTarget, ManualLayerTarget, Position,
+    RgbaColor, SelectedAnnotationLayer, get_count_type_color,
     overlay::{CircleStyle, OverlayElement},
 };
 
-use super::{AnnotationContext, AnnotationEditor, has_drafts, has_records};
+use super::{
+    ActiveInput, AnnotationContext, AnnotationEditor, editor::get_markers, has_drafts, has_records,
+};
+
+/// Pixel-center coordinates in floating-point image space.
+#[derive(Clone, Copy)]
+struct PixelCenter {
+    x: f32,
+    y: f32,
+}
 
 impl AnnotationEditor {
     /// Build a coherent panel and overlay snapshot for the displayed plane.
-    pub(crate) fn snapshot(&self, context: &AnnotationContext) -> AnnotationSnapshot {
+    pub(crate) fn build_snapshot(&self, context: &AnnotationContext) -> AnnotationSnapshot {
         let grid = context.target.grid;
         let layers: Vec<_> = self
             .layers
             .iter()
             .filter(|(_, layer)| layer.grid == grid)
             .map(|(&id, layer)| AnnotationLayerSummary {
-                target: AnnotationLayerTarget {
-                    layer: AnnotationLayerKey::Manual(id),
+                target: AnnotationLayerTarget::Manual(ManualLayerTarget {
+                    id,
                     revision: layer.revision,
-                },
+                }),
                 name: layer.name.clone(),
-                kind: layer.records.kind(),
+                kind: layer.records.get_kind(),
                 visible: layer.visible,
                 has_records: has_records(&layer.records),
                 has_drafts: has_drafts(&layer.records),
             })
-            .chain(
-                context
-                    .generated
-                    .iter()
-                    .map(|layer| AnnotationLayerSummary {
-                        target: AnnotationLayerTarget {
-                            layer: AnnotationLayerKey::Generated(layer.id),
-                            revision: context.target.process_revision,
-                        },
-                        name: context.get_generated_name(layer.id).to_owned(),
-                        kind: layer.id.kind,
-                        visible: !self.hidden_generated.contains(&layer.id),
-                        has_records: has_records(layer.get_records()),
-                        has_drafts: false,
+            .chain(context.generated.iter().map(|layer| {
+                let id = layer.get_id();
+                AnnotationLayerSummary {
+                    target: AnnotationLayerTarget::Generated(GeneratedLayerTarget {
+                        id,
+                        revision: context.target.process_revision,
                     }),
-            )
+                    name: context.get_generated_name(id).to_owned(),
+                    kind: id.kind,
+                    visible: !self.hidden_generated.contains(&id),
+                    has_records: has_records(layer.get_records()),
+                    has_drafts: false,
+                }
+            }))
             .collect();
-        let selected = self
+        let selected_target = self
             .selection
             .get(&grid)
-            .and_then(|key| layers.iter().find(|summary| summary.target.layer == *key))
+            .and_then(|key| {
+                layers
+                    .iter()
+                    .find(|summary| summary.target.get_key() == *key)
+            })
             .or_else(|| layers.first())
             .map(|summary| summary.target);
-        let details = selected.and_then(|target| self.get_details(target, context));
-        let overlays = self.render_overlays(context, &layers, selected);
+        let selected = selected_target.and_then(|target| {
+            let details = self.get_details(target, context)?;
+            Some(SelectedAnnotationLayer { target, details })
+        });
+        let overlays = self.render_overlays(context, &layers, selected_target);
         AnnotationSnapshot {
             layers,
             selected,
-            details,
             mode: self.mode,
-            load_confirmation: self.load_confirmation(context.target.load_generation),
+            load_confirmation: self.get_load_confirmation(context.target.load_generation),
             overlays,
         }
     }
@@ -69,20 +82,20 @@ impl AnnotationEditor {
         context: &AnnotationContext,
     ) -> Option<AnnotationDetails> {
         let (_, records) = self.get_records(target, context).ok()?;
-        let position = context.position();
+        let position = context.get_position();
         Some(match records {
             AnnotationRecords::Counts(layer) => {
                 let mut types: Vec<_> = layer
-                    .names
+                    .types
                     .iter()
-                    .map(|(&id, name)| CountTypeSummary {
+                    .map(|(&id, kind)| CountTypeSummary {
                         id,
-                        name: name.clone(),
-                        visible: layer.visibility.get(&id).copied().unwrap_or(true),
+                        name: kind.name.clone(),
+                        visible: kind.visible,
                     })
                     .collect();
                 types.sort_by_key(|group| group.id);
-                let active_type = self.get_active_type(target.layer, layer);
+                let active_type = self.get_active_type(target.get_key(), layer);
                 let review_index = active_type
                     .and_then(|type_id| self.get_review_index(target, position, type_id));
                 AnnotationDetails::Counts {
@@ -111,7 +124,7 @@ impl AnnotationEditor {
     ) -> Vec<OverlayElement> {
         let mut elements = Vec::new();
         let mut highlight = None;
-        let position = context.position();
+        let position = context.get_position();
         for layer in layers.iter().filter(|layer| layer.visible) {
             let Ok((_, records)) = self.get_records(layer.target, context) else {
                 continue;
@@ -119,43 +132,40 @@ impl AnnotationEditor {
             draw_records(&mut elements, records, position);
             if selected == Some(layer.target)
                 && let AnnotationRecords::Counts(counts) = records
-                && let Some(type_id) = self.get_active_type(layer.target.layer, counts)
-                && counts.visibility.get(&type_id) != Some(&false)
+                && let Some(type_id) = self.get_active_type(layer.target.get_key(), counts)
+                && counts.is_type_visible(type_id)
                 && let Some(index) = self.get_review_index(layer.target, position, type_id)
-                && let Some(marker) = counts
-                    .counts
-                    .get_position(position)
-                    .and_then(|groups| groups.get(&type_id))
-                    .and_then(|markers| markers.get(index))
+                && let Some(marker) = get_markers(counts, position, type_id).get(index)
             {
                 highlight = render_count(marker.position, get_count_type_color(type_id), true);
             }
         }
         elements.extend(highlight);
-        if let Some(anchor) = &self.first_point
-            && anchor.target == context.target
-            && let Some((x, y)) = pixel_center(anchor.point)
-        {
-            elements.push(OverlayElement::Point {
-                x,
-                y,
-                radius: 4.0,
-                color: RgbaColor::new(255, 200, 0, 255),
-            });
-        }
-        if let Some(lasso) = &self.lasso
-            && lasso.target == context.target
-        {
-            elements.extend(render_segment(
-                &lasso.points,
-                RgbaColor::new(255, 100, 100, 255),
-            ));
+        match &self.active_input {
+            Some(ActiveInput::TraceAnchor(anchor))
+                if anchor.target == context.target
+                    && let Some(center) = get_pixel_center(anchor.point) =>
+            {
+                elements.push(OverlayElement::Point {
+                    x: center.x,
+                    y: center.y,
+                    radius: 4.0,
+                    color: RgbaColor::new(255, 200, 0, 255),
+                });
+            }
+            Some(ActiveInput::Lasso(lasso)) if lasso.target == context.target => {
+                elements.extend(render_segment(
+                    &lasso.points,
+                    RgbaColor::new(255, 100, 100, 255),
+                ));
+            }
+            _ => {}
         }
         elements
     }
 }
 
-/// Draw one layer's records at the requested position.
+/// Draw one layer's records at the requested position in deterministic order.
 fn draw_records(
     elements: &mut Vec<OverlayElement>,
     records: &AnnotationRecords,
@@ -164,8 +174,10 @@ fn draw_records(
     match records {
         AnnotationRecords::Counts(counts) => {
             if let Some(groups) = counts.counts.get_position(position) {
-                for (&type_id, markers) in groups {
-                    if counts.visibility.get(&type_id) == Some(&false) {
+                let mut ordered: Vec<_> = groups.iter().collect();
+                ordered.sort_unstable_by_key(|&(&type_id, _)| type_id);
+                for (&type_id, markers) in ordered {
+                    if !counts.is_type_visible(type_id) {
                         continue;
                     }
                     let color = get_count_type_color(type_id);
@@ -207,8 +219,11 @@ fn render_count((x, y): (u64, u64), color: RgbaColor, selected: bool) -> Option<
 }
 
 /// Convert integer trace coordinates to centers of the rendered pixels.
-fn pixel_center((x, y): (u64, u64)) -> Option<(f32, f32)> {
-    Some((x.to_f32()? + 0.5, y.to_f32()? + 0.5))
+fn get_pixel_center((x, y): (u64, u64)) -> Option<PixelCenter> {
+    Some(PixelCenter {
+        x: x.to_f32()? + 0.5,
+        y: y.to_f32()? + 0.5,
+    })
 }
 
 /// Draw a trace segment at pixel centers.
@@ -216,7 +231,7 @@ fn render_segment(segment: &[(u64, u64)], color: RgbaColor) -> Option<OverlayEle
     let points: Vec<_> = segment
         .iter()
         .copied()
-        .map(pixel_center)
+        .map(|point| get_pixel_center(point).map(|center| (center.x, center.y)))
         .collect::<Option<_>>()?;
     (points.len() >= 2).then_some(OverlayElement::Polyline {
         points,

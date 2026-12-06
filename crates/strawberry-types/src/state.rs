@@ -1,4 +1,4 @@
-use crate::{BgraColor, Position, RgbColor};
+use super::{BgraColor, Position, RgbColor};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::Error as _};
 use std::collections::{BTreeMap, HashMap, HashSet, btree_map};
@@ -12,13 +12,6 @@ use std::{
 use strawberry_processing::segmentation::{FeatureConfig, ForestConfig, InferenceConfig};
 use strawberry_processing::threshold::AutoThresholdMethod;
 use strawberry_processing::{local_maxima::ThresholdType, morphology::MorphologyOperation};
-
-// Counter-specific types
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CountData {
-    pub position: (u64, u64), // X, Y
-    pub size: u16,
-}
 
 // Individual tool states
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,16 +58,6 @@ impl Default for DifferenceOfGaussiansState {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GrayscaleState {
     pub is_enabled: bool,
-}
-
-type PathSegment = Vec<(u64, u64)>;
-type Path = Vec<PathSegment>;
-
-/// Paths traced on one position.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PositionTraces {
-    pub paths: Vec<Path>,
-    pub current_path_segments: Vec<PathSegment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -158,66 +141,6 @@ pub struct ThresholdState {
     pub is_enabled: bool,
     pub auto_threshold: bool,
     pub auto_method: AutoThresholdMethod,
-}
-
-/// Values kept separately for each X, Y, Z, T position.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PerPosition<T> {
-    positions: Arc<BTreeMap<Position, Arc<T>>>,
-}
-
-impl<T> Default for PerPosition<T> {
-    /// Create an empty position-addressed collection.
-    fn default() -> Self {
-        Self {
-            positions: Arc::default(),
-        }
-    }
-}
-
-impl<T: Clone + Default> PerPosition<T> {
-    /// Return the recorded value at a specific position.
-    #[must_use]
-    pub fn get_position(&self, position: Position) -> Option<&T> {
-        self.positions.get(&position).map(Arc::as_ref)
-    }
-
-    /// Return a position's value, creating an empty one if needed.
-    pub fn get_position_mut(&mut self, position: Position) -> &mut T {
-        Arc::make_mut(
-            Arc::make_mut(&mut self.positions)
-                .entry(position)
-                .or_default(),
-        )
-    }
-
-    /// Iterate over recorded positions and their values in frame-major order.
-    pub fn iter(&self) -> impl Iterator<Item = (Position, &T)> {
-        self.positions
-            .iter()
-            .map(|(&position, value)| (position, value.as_ref()))
-    }
-
-    /// Map all positions and merge records at coincident destinations in source order.
-    #[must_use]
-    pub fn map_positions(
-        &self,
-        map: impl Fn(Position) -> Position,
-        mut merge: impl FnMut(&mut T, &T),
-    ) -> Self {
-        let mut output = Self::default();
-        for (position, value) in self.iter() {
-            merge(output.get_position_mut(map(position)), value);
-        }
-        output
-    }
-
-    /// Iterate mutably over every recorded position's value.
-    pub fn values_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        Arc::make_mut(&mut self.positions)
-            .values_mut()
-            .map(Arc::make_mut)
-    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -790,7 +713,7 @@ impl Default for AutomaticSegmentationState {
 /// Aggregated tool state enum
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ToolState {
-    AutomaticSegmentationState(Box<crate::AutomaticSegmentationState>),
+    AutomaticSegmentationState(Box<AutomaticSegmentationState>),
     CompositorState(CompositorState),
     ContrastState(ContrastState),
     DifferenceOfGaussiansState(DifferenceOfGaussiansState),
@@ -802,7 +725,7 @@ pub enum ToolState {
     RollingBallState(RollingBallState),
     SobelState(SobelState),
     ThresholdState(ThresholdState),
-    #[serde(rename = "AutomaticCounterState")]
+    #[serde(alias = "AutomaticCounterState")]
     CounterState(CounterState),
     DecomposerState(DecomposerState),
     WatershedState(WatershedState),

@@ -32,6 +32,7 @@ pub fn resolve_canvas_owner(
 ) -> Result<Option<GestureOwner>> {
     let owner = match input {
         ToolInput::InteractionStart(..) => {
+            *gesture_owner = None;
             *gesture_owner = if let Some((id, tool)) = labeling_tool {
                 validate_tool_canvas_target(tool, target)?;
                 Some(GestureOwner::Tool(id))

@@ -46,6 +46,7 @@ actions!([
     RollingBallSettings,
     WatershedSettings,
     ManagerSettings,
+    AnnotationSettings,
     DecomposerSettings,
     SobelSettings,
 ]);
@@ -264,6 +265,11 @@ pub fn install(
             label: "Pipeline",
             hint: CommandHint::Category("Workspace"),
             action: Box::new(ManagerSettings),
+        },
+        PalleteCommand {
+            label: "Annotations",
+            hint: CommandHint::Category("Workspace"),
+            action: Box::new(AnnotationSettings),
         },
         PalleteCommand {
             label: "Load Images…",

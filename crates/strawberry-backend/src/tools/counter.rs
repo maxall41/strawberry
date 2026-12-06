@@ -1,17 +1,19 @@
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::Arc};
 
-use super::{
-    base::{ToolBase, ToolEvents},
-    cache::ToolCache,
-};
-use crate::{impl_tool_backend_basics, utils::binary_image::BinaryImageWrapper};
+use anyhow::Result;
 use async_trait::async_trait;
 use image::RgbaImage;
 use lutz::{Pixel, lutz};
 use strawberry_types::{
-    AnnotationLayer, AnnotationRecords, BackendToolType, CountAnnotations, CountData, CounterState,
-    ImageCollection, PerPosition, PipelineData, PlaneProgressExt, ReportPlaneProgress, Shape,
-    StageOutput, ToolBackend, ToolId, ToolInput, ToolState,
+    AnnotationLayer, AnnotationRecords, BackendToolType, CountAnnotations, CountData, CountType,
+    CounterState, ImageCollection, InputGeometry, PerPosition, PipelineData, PlaneProgressExt,
+    ReportPlaneProgress, StageOutput, ToolBackend, ToolId, ToolInput, ToolState,
+};
+
+use super::{
+    super::{impl_tool_backend_basics, utils::binary_image::BinaryImageWrapper},
+    base::{ToolBase, ToolEvents},
+    cache::ToolCache,
 };
 
 const DETECTION_TYPE: u16 = 1;
@@ -23,7 +25,7 @@ pub struct Counter {
 }
 
 /// Find the centroid and size of each connected foreground component in a plane.
-fn detect_blob_centroids(image: &RgbaImage) -> anyhow::Result<Vec<CountData>> {
+fn detect_blob_centroids(image: &RgbaImage) -> Result<Vec<CountData>> {
     let binary = BinaryImageWrapper::new(image, 128);
     lutz::<BinaryImageWrapper, Vec<Pixel>>(binary)
         .filter(|pixels| !pixels.is_empty())
@@ -61,7 +63,7 @@ impl ToolBackend for Counter {
         &mut self,
         images: ImageCollection,
         report_planes: ReportPlaneProgress,
-    ) -> anyhow::Result<StageOutput> {
+    ) -> Result<StageOutput> {
         let mut detected = PerPosition::<HashMap<u16, Vec<CountData>>>::default();
         let planes = images.get_shape().coordinates().zip(images.planes());
         for (coordinates, plane) in planes.report_progress(report_planes) {
@@ -78,8 +80,7 @@ impl ToolBackend for Counter {
             images,
             AnnotationRecords::Counts(CountAnnotations {
                 counts: detected,
-                names: HashMap::from([(DETECTION_TYPE, "Detections".into())]),
-                visibility: HashMap::new(),
+                types: HashMap::from([(DETECTION_TYPE, CountType::new("Detections"))]),
             }),
         ))
     }
@@ -89,17 +90,16 @@ impl ToolBackend for Counter {
         &self,
         data: &mut PipelineData,
         id: ToolId,
-        _input: Shape,
-        derived: Option<&AnnotationRecords>,
+        _input: InputGeometry,
+        derived: Option<Arc<AnnotationRecords>>,
     ) {
         if let Some(records) = derived {
-            data.annotations
-                .push(AnnotationLayer::new(id, records.clone()));
+            data.annotations.push(AnnotationLayer::new(id, records));
         }
     }
 
     /// Accept tool input without modifying this automatic stage.
-    fn handle_input(&mut self, _message: ToolInput) -> anyhow::Result<()> {
+    fn handle_input(&mut self, _message: ToolInput) -> Result<()> {
         Ok(())
     }
 }

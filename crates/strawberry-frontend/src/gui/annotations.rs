@@ -1,8 +1,8 @@
 use std::{collections::HashMap, ops::Range, sync::Arc};
 
 use gpui::{
-    ClickEvent, Context, CursorStyle, Div, ElementId, FocusHandle, FontWeight, IntoElement,
-    KeyDownEvent, MouseButton, Pixels, PromptLevel, Render, Rgba, Role, ScrollHandle,
+    App, ClickEvent, Context, CursorStyle, Div, ElementId, EventEmitter, FocusHandle, Focusable,
+    FontWeight, IntoElement, KeyDownEvent, MouseButton, Render, Rgba, Role, ScrollHandle,
     ScrollStrategy, Stateful, Toggled, UniformListScrollHandle, Window, div, prelude::*, px,
     uniform_list,
 };
@@ -10,31 +10,54 @@ use rfd::AsyncFileDialog;
 use strawberry_types::{
     AnnotationCommand, AnnotationDetails, AnnotationEdit, AnnotationLayerKey, AnnotationLayerKind,
     AnnotationLayerSummary, AnnotationLayerTarget, AnnotationSnapshot, CanvasTarget, CommandSender,
-    CountData, CountTypeSummary, DraftResolution, PipelineCommand, PositionTraces,
-    get_count_type_color,
+    CountData, CountTypeSummary, DraftResolution, ManualLayerTarget, PipelineCommand,
+    PositionTraces, get_count_type_color,
 };
 use tokio::sync::oneshot;
 
 use super::{
-    Button, ButtonVariant, icon::Icon, text_buffer::TextBuffer, theme, tool_panel,
+    Button, ButtonVariant,
+    icon::Icon,
+    prompts::{ask_trace_draft_resolution, confirm_delete_count_type, confirm_delete_layer},
+    text_buffer::{InlineKeyOutcome, InlineTextBuffer},
+    theme, tool_panel,
     tooltip::TooltipView,
 };
 
 const COUNT_ROW_HEIGHT: f32 = 36.0;
 const MAX_VISIBLE_COUNT_ROWS: usize = 6;
 
-/// In-progress editing of a layer name.
+/// Events emitted by `AnnotationPanel` when workspace-level header buttons need refresh.
+pub enum AnnotationPanelEvent {
+    DialogStateChanged,
+}
+
+/// Displayed frame target, annotation snapshot, and currency flag kept in lockstep.
+struct DisplayedAnnotations {
+    target: CanvasTarget,
+    snapshot: Arc<AnnotationSnapshot>,
+    output_current: bool,
+}
+
+/// In-progress editing of a manual layer name.
 struct RenameLayer {
+    target: ManualLayerTarget,
+    text: InlineTextBuffer,
+}
+
+/// Shared row parameters for rendering a virtualized count marker list.
+#[derive(Clone, Copy)]
+struct CountMarkerListContext {
     target: AnnotationLayerTarget,
-    text: TextBuffer,
-    select_all: bool,
+    type_id: u16,
+    dot_color: Rgba,
+    editable: bool,
 }
 
 pub struct AnnotationPanel {
     sender: CommandSender,
-    target: Option<CanvasTarget>,
-    snapshot: Arc<AnnotationSnapshot>,
-    output_current: bool,
+    focus_handle: FocusHandle,
+    frame: Option<DisplayedAnnotations>,
     show_markers: bool,
     layers_scroll: ScrollHandle,
     count_types_scroll: ScrollHandle,
@@ -46,7 +69,15 @@ pub struct AnnotationPanel {
     rename: Option<RenameLayer>,
     rename_focus: FocusHandle,
     file_dialog_open: bool,
-    error: Option<String>,
+}
+
+impl EventEmitter<AnnotationPanelEvent> for AnnotationPanel {}
+
+impl Focusable for AnnotationPanel {
+    /// Return the panel's root focus handle for keyboard shortcuts.
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
 }
 
 impl AnnotationPanel {
@@ -54,9 +85,8 @@ impl AnnotationPanel {
     pub fn new(sender: CommandSender, cx: &Context<Self>) -> Self {
         Self {
             sender,
-            target: None,
-            snapshot: Arc::default(),
-            output_current: false,
+            focus_handle: cx.focus_handle(),
+            frame: None,
             show_markers: false,
             layers_scroll: ScrollHandle::new(),
             count_types_scroll: ScrollHandle::new(),
@@ -68,61 +98,102 @@ impl AnnotationPanel {
             rename: None,
             rename_focus: cx.focus_handle(),
             file_dialog_open: false,
-            error: None,
         }
     }
 
     /// Refresh layer controls and keep the reviewed count within the visible list.
     pub fn show(
         &mut self,
-        target: Option<CanvasTarget>,
+        target: CanvasTarget,
         snapshot: Arc<AnnotationSnapshot>,
         output_current: bool,
         cx: &mut Context<Self>,
     ) {
-        if self.target.map(|canvas| canvas.load_generation)
-            != target.map(|canvas| canvas.load_generation)
-        {
+        let previous_generation = self.frame.as_ref().map(|frame| frame.target.load_generation);
+        if previous_generation != Some(target.load_generation) {
             self.rename = None;
-            self.error = None;
         }
         if let Some(rename) = &self.rename
-            && snapshot.selected != Some(rename.target)
+            && !snapshot
+                .layers
+                .iter()
+                .any(|layer| layer.target == AnnotationLayerTarget::Manual(rename.target))
         {
             self.rename = None;
         }
-        let old_review = get_review_index(&self.snapshot);
+        let old_snapshot = self.frame.as_ref().map(|frame| &frame.snapshot);
+        let old_review = old_snapshot.and_then(|previous| get_review_index(previous));
+        let old_selected = old_snapshot.and_then(|previous| {
+            previous
+                .selected
+                .as_ref()
+                .map(|selected| selected.target)
+        });
+        let new_selected = snapshot.selected.as_ref().map(|selected| selected.target);
         if let Some(index) = get_review_index(&snapshot)
-            && (old_review != Some(index) || self.snapshot.selected != snapshot.selected)
+            && (old_review != Some(index) || old_selected != new_selected)
         {
             self.counts_scroll
                 .scroll_to_item(index, ScrollStrategy::Nearest);
         }
-        self.target = target;
-        self.snapshot = snapshot;
-        self.output_current = output_current;
+        self.frame = Some(DisplayedAnnotations {
+            target,
+            snapshot,
+            output_current,
+        });
         cx.notify();
+    }
+
+    /// Clear displayed annotation state when the active image collection is unloaded.
+    pub fn clear(&mut self, cx: &mut Context<Self>) {
+        self.frame = None;
+        self.rename = None;
+        cx.notify();
+    }
+
+    /// Cancel any open inline rename, such as when leaving the Annotations tab.
+    pub fn cancel_rename(&mut self, cx: &mut Context<Self>) {
+        if self.rename.take().is_some() {
+            cx.notify();
+        }
     }
 
     /// Return whether an annotation file can currently be loaded.
     #[must_use]
     pub const fn can_load(&self) -> bool {
-        self.target.is_some() && !self.file_dialog_open
+        self.frame.is_some() && !self.file_dialog_open
     }
 
     /// Return whether the selected annotation layer can currently be saved.
     #[must_use]
     pub fn can_save(&self) -> bool {
+        let Some(frame) = &self.frame else {
+            return false;
+        };
         !self.file_dialog_open
             && self.get_selected_layer().is_some_and(|layer| {
-                self.output_current || matches!(layer.target.layer, AnnotationLayerKey::Manual(_))
+                frame.output_current || matches!(layer.target, AnnotationLayerTarget::Manual(_))
             })
+    }
+
+    /// Borrow the displayed snapshot when an image frame is loaded.
+    fn get_snapshot(&self) -> Option<&AnnotationSnapshot> {
+        self.frame.as_ref().map(|frame| frame.snapshot.as_ref())
+    }
+
+    /// Return whether the latest pipeline output is current.
+    const fn is_output_current(&self) -> bool {
+        match &self.frame {
+            Some(frame) => frame.output_current,
+            None => false,
+        }
     }
 
     /// Find the current selection among the displayed layers.
     fn get_selected_layer(&self) -> Option<&AnnotationLayerSummary> {
-        let selected = self.snapshot.selected?;
-        self.snapshot
+        let snapshot = self.get_snapshot()?;
+        let selected = snapshot.selected.as_ref()?.target;
+        snapshot
             .layers
             .iter()
             .find(|layer| layer.target == selected)
@@ -130,35 +201,74 @@ impl AnnotationPanel {
 
     /// Queue an operation against the displayed frame.
     fn send(&self, command: AnnotationCommand) {
-        if let Some(target) = self.target {
-            send_command(&self.sender, target, command);
+        if let Some(frame) = &self.frame {
+            send_annotation_command(&self.sender, frame.target, command);
+        }
+    }
+
+    /// Update the file-dialog lock and notify the viewer so header buttons refresh.
+    fn set_file_dialog_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.file_dialog_open != open {
+            self.file_dialog_open = open;
+            cx.emit(AnnotationPanelEvent::DialogStateChanged);
+            cx.notify();
         }
     }
 
     /// Start editing the selected manual layer's name inline.
     fn begin_rename(
         &mut self,
-        layer: &AnnotationLayerSummary,
+        target: ManualLayerTarget,
+        name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut text = TextBuffer::new(layer.name.clone());
-        text.move_cursor(layer.name.len());
         self.rename = Some(RenameLayer {
-            target: layer.target,
-            text,
-            select_all: true,
+            target,
+            text: InlineTextBuffer::new_selected(name.to_owned()),
         });
         self.rename_focus.focus(window, cx);
         cx.notify();
     }
 
+    /// Return focus to the renamed layer row (or panel root) after ending inline editing.
+    fn restore_layer_focus(
+        &self,
+        target: ManualLayerTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = AnnotationLayerKey::Manual(target.id);
+        let keys: Vec<_> = self
+            .get_snapshot()
+            .map_or_default(|snapshot| {
+                snapshot
+                    .layers
+                    .iter()
+                    .map(|layer| layer.target.get_key())
+                    .collect()
+            });
+        if keys.contains(&key) {
+            self.layer_focus.focus(key, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    /// Cancel an active rename and return focus to the layer row.
+    fn finish_cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(edit) = self.rename.take() {
+            self.restore_layer_focus(edit.target, window, cx);
+            cx.notify();
+        }
+    }
+
     /// Submit a nonempty name to the layer the user started renaming.
-    fn commit_rename(&mut self, cx: &mut Context<Self>) {
+    fn commit_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(edit) = self.rename.take() else {
             return;
         };
-        let name = edit.text.text().trim();
+        let name = edit.text.get_text().trim();
         if name.is_empty() {
             self.rename = Some(edit);
             return;
@@ -167,59 +277,29 @@ impl AnnotationPanel {
             target: edit.target,
             name: name.to_owned(),
         });
+        self.restore_layer_focus(edit.target, window, cx);
         cx.notify();
     }
 
     /// Handle text editing keys while an inline layer rename field has focus.
-    fn handle_rename_key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn handle_rename_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         let Some(rename) = &mut self.rename else {
             return;
         };
-        let stroke = &event.keystroke;
-        match stroke.key.as_str() {
-            "enter" => self.commit_rename(cx),
-            "escape" => self.rename = None,
-            "a" if stroke.modifiers.platform => rename.select_all = true,
-            "v" if stroke.modifiers.platform => {
-                if let Some(value) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    let text = value.lines().next().unwrap_or_default();
-                    insert_name_text(rename, text);
-                }
-            }
-            "backspace" | "delete" => {
-                if rename.select_all || stroke.modifiers.platform {
-                    rename.text = TextBuffer::default();
-                } else {
-                    let cursor = rename.text.cursor();
-                    let end = if stroke.key == "backspace" {
-                        rename.text.find_boundary_before(cursor)
-                    } else {
-                        rename.text.find_boundary_after(cursor)
-                    };
-                    rename.text.delete_to(end);
-                }
-                rename.select_all = false;
-            }
-            "left" | "right" => {
-                let cursor = rename.text.cursor();
-                let destination = if stroke.key == "left" {
-                    rename.text.find_boundary_before(cursor)
-                } else {
-                    rename.text.find_boundary_after(cursor)
-                };
-                rename.text.move_cursor(destination);
-                rename.select_all = false;
-            }
-            _ if !stroke.modifiers.platform && !stroke.modifiers.control => {
-                if let Some(text) = stroke
-                    .key_char
-                    .as_deref()
-                    .filter(|text| !text.chars().any(char::is_control))
-                {
-                    insert_name_text(rename, text);
-                }
-            }
-            _ => {}
+        match rename
+            .text
+            .apply_keystroke(&event.keystroke, clipboard.as_deref())
+        {
+            InlineKeyOutcome::Handled => {}
+            InlineKeyOutcome::Submit => self.commit_rename(window, cx),
+            InlineKeyOutcome::Cancel => self.finish_cancel_rename(window, cx),
+            InlineKeyOutcome::Ignored => return,
         }
         cx.stop_propagation();
         cx.notify();
@@ -233,16 +313,19 @@ impl AnnotationPanel {
         let Some(direction) = tool_panel::ListDirection::from_key(event) else {
             return;
         };
-        let keys: Vec<_> = self
-            .snapshot
+        let Some(snapshot) = self.get_snapshot() else {
+            return;
+        };
+        let keys: Vec<_> = snapshot
             .layers
             .iter()
-            .map(|layer| layer.target.layer)
+            .map(|layer| layer.target.get_key())
             .collect();
         let current = self.layer_focus.focused_index(&keys, window).or_else(|| {
-            self.snapshot
-                .selected
-                .and_then(|selected| keys.iter().position(|&key| key == selected.layer))
+            snapshot.selected.as_ref().and_then(|selected| {
+                keys.iter()
+                    .position(|&key| key == selected.target.get_key())
+            })
         });
         let Some(target) = tool_panel::next_list_index(current, keys.len(), direction) else {
             return;
@@ -270,7 +353,10 @@ impl AnnotationPanel {
         };
         let Some(AnnotationDetails::Counts {
             types, active_type, ..
-        }) = &self.snapshot.details
+        }) = self
+            .get_snapshot()
+            .and_then(|snapshot| snapshot.selected.as_ref())
+            .map(|selected| &selected.details)
         else {
             return;
         };
@@ -297,33 +383,54 @@ impl AnnotationPanel {
     /// Confirm before deleting a manual layer that holds records or draft segments.
     fn confirm_delete_layer(
         &self,
+        target: ManualLayerTarget,
         layer: &AnnotationLayerSummary,
         window: &Window,
         cx: &Context<Self>,
     ) {
-        let command = AnnotationCommand::DeleteLayer {
-            target: layer.target,
-        };
+        let command = AnnotationCommand::DeleteLayer { target };
         if !layer.has_records && !layer.has_drafts {
             self.send(command);
             return;
         }
-        let Some(target) = self.target else {
+        let Some(canvas) = self.frame.as_ref().map(|frame| frame.target) else {
             return;
         };
         let name = layer.name.clone();
         let sender = self.sender.clone();
         cx.spawn_in(window, async move |_, cx| {
-            let answer = cx
-                .prompt(
-                    PromptLevel::Warning,
-                    &format!("Delete {name}?"),
-                    Some("This deletes all annotations in the layer."),
-                    &["Delete", "Cancel"],
-                )
-                .await;
-            if answer.ok() == Some(0) {
-                send_command(&sender, target, command);
+            if confirm_delete_layer(cx, &name).await {
+                send_annotation_command(&sender, canvas, command);
+            }
+        })
+        .detach();
+    }
+
+    /// Confirm before deleting a count type when the layer holds markers across planes.
+    fn confirm_delete_count_type(
+        &self,
+        target: AnnotationLayerTarget,
+        type_id: u16,
+        name: String,
+        has_records: bool,
+        window: &Window,
+        cx: &Context<Self>,
+    ) {
+        let command = AnnotationCommand::Edit {
+            target,
+            edit: AnnotationEdit::DeleteCountType(type_id),
+        };
+        if !has_records {
+            self.send(command);
+            return;
+        }
+        let Some(canvas) = self.frame.as_ref().map(|frame| frame.target) else {
+            return;
+        };
+        let sender = self.sender.clone();
+        cx.spawn_in(window, async move |_, cx| {
+            if confirm_delete_count_type(cx, &name).await {
+                send_annotation_command(&sender, canvas, command);
             }
         })
         .detach();
@@ -331,12 +438,15 @@ impl AnnotationPanel {
 
     /// Open a file chooser for either of the two annotation formats.
     pub fn open_load_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(target) = self.target.filter(|_| !self.file_dialog_open) else {
+        let Some(target) = self
+            .frame
+            .as_ref()
+            .filter(|_| !self.file_dialog_open)
+            .map(|frame| frame.target)
+        else {
             return;
         };
-        self.file_dialog_open = true;
-        self.error = None;
-        cx.notify();
+        self.set_file_dialog_open(true, cx);
         cx.spawn_in(window, async move |this, cx| {
             let file = AsyncFileDialog::new()
                 .add_filter("Strawberry counts", &["sbcounts"])
@@ -344,28 +454,15 @@ impl AnnotationPanel {
                 .pick_file()
                 .await;
             let _ = this.update(cx, |panel, cx| {
-                panel.file_dialog_open = false;
+                panel.set_file_dialog_open(false, cx);
                 if let Some(file) = file {
                     let path = file.path().to_path_buf();
-                    let extension = path.extension().and_then(|extension| extension.to_str());
-                    let kind = extension.and_then(|extension| {
-                        [AnnotationLayerKind::Counts, AnnotationLayerKind::Traces]
-                            .into_iter()
-                            .find(|&kind| {
-                                extension.eq_ignore_ascii_case(get_extension_for_kind(kind))
-                            })
-                    });
-                    if let Some(kind) = kind {
-                        send_command(
-                            &panel.sender,
-                            target,
-                            AnnotationCommand::Load { path, kind },
-                        );
-                    } else {
-                        panel.error = Some("Choose a .sbcounts or .sbtraces file.".to_owned());
-                    }
+                    send_annotation_command(
+                        &panel.sender,
+                        target,
+                        AnnotationCommand::Load { path },
+                    );
                 }
-                cx.notify();
             });
         })
         .detach();
@@ -373,36 +470,22 @@ impl AnnotationPanel {
 
     /// Resolve drafts before opening the whole-layer save dialog.
     pub fn open_save_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(canvas) = self.target.filter(|_| !self.file_dialog_open) else {
+        let Some(canvas) = self
+            .frame
+            .as_ref()
+            .filter(|_| !self.file_dialog_open)
+            .map(|frame| frame.target)
+        else {
             return;
         };
         let Some(layer) = self.get_selected_layer().cloned() else {
             return;
         };
-        self.file_dialog_open = true;
-        self.error = None;
-        cx.notify();
+        self.set_file_dialog_open(true, cx);
         let sender = self.sender.clone();
         cx.spawn_in(window, async move |this, cx| {
             let resolution = if layer.has_drafts {
-                match cx
-                    .prompt(
-                        PromptLevel::Info,
-                        "Save traces with drafts?",
-                        Some("Applies to drafts on all planes."),
-                        &[
-                            "Commit Drafts and Save",
-                            "Discard Drafts and Save",
-                            "Cancel",
-                        ],
-                    )
-                    .await
-                    .ok()
-                {
-                    Some(0) => Some(DraftResolution::Commit),
-                    Some(1) => Some(DraftResolution::Discard),
-                    _ => None,
-                }
+                ask_trace_draft_resolution(cx).await
             } else {
                 Some(DraftResolution::RequireResolved)
             };
@@ -421,7 +504,7 @@ impl AnnotationPanel {
                     if path.extension().is_none() {
                         path.set_extension(extension);
                     }
-                    send_command(
+                    send_annotation_command(
                         &sender,
                         canvas,
                         AnnotationCommand::Save {
@@ -433,59 +516,27 @@ impl AnnotationPanel {
                 }
             }
             let _ = this.update(cx, |panel, cx| {
-                panel.file_dialog_open = false;
-                cx.notify();
+                panel.set_file_dialog_open(false, cx);
             });
         })
         .detach();
     }
 
-    /// Build a dismissible error banner for file dialog validation issues.
-    fn render_error_banner(error: String, cx: &Context<Self>) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .py_1()
-            .pl_2()
-            .pr_1()
-            .rounded_md()
-            .border_1()
-            .border_color(theme::BORDER_MUTED)
-            .bg(theme::SURFACE_DEEP)
-            .text_xs()
-            .text_color(theme::DANGER_TEXT)
-            .child(
-                div()
-                    .flex_none()
-                    .child(Icon::warning().color(theme::DANGER_TEXT)),
-            )
-            .child(div().flex_1().min_w_0().child(error))
-            .child(
-                Button::new("dismiss-annotation-error")
-                    .variant(ButtonVariant::Ghost)
-                    .icon(Icon::x().color(theme::TEXT_MUTED), "Dismiss error")
-                    .size(px(20.))
-                    .min_w(px(20.))
-                    .min_h(px(20.))
-                    .rounded_sm()
-                    .on_click(cx.listener(|panel, _, _, cx| {
-                        panel.error = None;
-                        cx.notify();
-                    })),
-            )
-    }
-
-    /// Render one selectable layer row with kind icon, visibility, and inline actions.
-    fn render_layer_row(&self, layer: &AnnotationLayerSummary, cx: &Context<Self>) -> Div {
-        let key = layer.target.layer;
-        let selected = self.snapshot.selected == Some(layer.target);
-        let editable = matches!(key, AnnotationLayerKey::Manual(_));
+    /// Render one manual or generated layer row, or its inline rename editor.
+    fn render_layer_row(
+        &self,
+        layer: &AnnotationLayerSummary,
+        selected_target: Option<AnnotationLayerTarget>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let key = layer.target.get_key();
+        let selected = selected_target == Some(layer.target);
+        let manual_target = layer.target.as_manual();
         let id = format_layer_id(key);
         let renaming = self
             .rename
             .as_ref()
-            .filter(|edit| edit.target == layer.target);
+            .filter(|edit| AnnotationLayerTarget::Manual(edit.target) == layer.target);
 
         let mut row = tool_panel::row()
             .id(ElementId::Name(format!("layer-row-{id}").into()))
@@ -505,25 +556,30 @@ impl AnnotationPanel {
             })
             .hover(|style| style.bg(theme::SURFACE_ALT))
             .focus_visible(|style| style.bg(theme::SURFACE_ALT))
-            .on_click(cx.listener(move |panel, _, _, cx| {
+            .on_click(cx.listener(move |panel, _, window, cx| {
                 cx.stop_propagation();
                 if panel
                     .rename
                     .as_ref()
-                    .is_some_and(|edit| edit.target.layer == key)
+                    .is_some_and(|edit| AnnotationLayerKey::Manual(edit.target.id) == key)
                 {
                     return;
                 }
                 panel.rename = None;
+                panel.layer_focus.focus(key, window, cx);
                 panel.send(AnnotationCommand::SelectLayer(key));
                 cx.notify();
             }))
             .child(tool_panel::radio_indicator(selected, theme::ACCENT));
 
         if let Some(edit) = renaming {
-            row = self.render_layer_rename_controls(row, edit, cx);
+            row = self
+                .render_layer_rename_controls(row, edit, cx)
+                .on_mouse_down_out(cx.listener(|panel, _, _, cx| {
+                    panel.cancel_rename(cx);
+                }));
         } else {
-            row = Self::render_layer_display_controls(row, layer, &id, selected, editable, cx);
+            row = Self::render_layer_display_controls(row, layer, &id, selected, manual_target, cx);
         }
 
         div().flex().flex_col().flex_none().min_w_0().child(row)
@@ -535,17 +591,17 @@ impl AnnotationPanel {
         layer: &AnnotationLayerSummary,
         id: &str,
         selected: bool,
-        editable: bool,
+        manual_target: Option<ManualLayerTarget>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let key = layer.target.layer;
-        let layer_for_rename = layer.clone();
+        let key = layer.target.get_key();
+        let editable = manual_target.is_some();
         let layer_for_delete = layer.clone();
         let kind_icon = match layer.kind {
             AnnotationLayerKind::Counts => Icon::place_count(),
             AnnotationLayerKind::Traces => Icon::smart_trace(),
         }
-        .size(13.)
+        .size(14.)
         .color(if selected && layer.visible {
             theme::TEXT
         } else {
@@ -567,7 +623,8 @@ impl AnnotationPanel {
             })
             .child(layer.name.clone());
 
-        if editable {
+        if let Some(target) = manual_target {
+            let name_for_rename = layer.name.clone();
             name_el = name_el
                 .tooltip(|_, cx| {
                     cx.new(|_| TooltipView {
@@ -580,7 +637,7 @@ impl AnnotationPanel {
                         return;
                     }
                     cx.stop_propagation();
-                    panel.begin_rename(&layer_for_rename, window, cx);
+                    panel.begin_rename(target, &name_for_rename, window, cx);
                 }));
         }
 
@@ -601,15 +658,14 @@ impl AnnotationPanel {
                 row.child(
                     div()
                         .flex_none()
-                        .h(px(18.))
+                        .h(px(20.))
                         .flex()
                         .items_center()
-                        .px(px(5.))
+                        .px(px(6.))
                         .rounded_sm()
-                        .bg(theme::SURFACE)
-                        .border_1()
-                        .border_color(theme::BORDER_MUTED)
+                        .bg(theme::SURFACE_DEEP)
                         .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::TEXT_MUTED)
                         .child("Auto"),
                 )
@@ -623,14 +679,14 @@ impl AnnotationPanel {
                         panel.send(AnnotationCommand::ToggleVisibility(key));
                     })),
             )
-            .when(editable, |row| {
+            .when_some(manual_target, |row, target| {
                 row.child(
                     Button::new(ElementId::Name(format!("delete-{id}").into()))
                         .variant(ButtonVariant::Delete)
                         .tooltip_text("Delete layer")
                         .aria_label("Delete layer")
                         .on_click(cx.listener(move |panel, _, window, cx| {
-                            panel.confirm_delete_layer(&layer_for_delete, window, cx);
+                            panel.confirm_delete_layer(target, &layer_for_delete, window, cx);
                         })),
                 )
             })
@@ -644,15 +700,7 @@ impl AnnotationPanel {
         edit: &RenameLayer,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
-        let (before, after) = if edit.select_all {
-            (edit.text.text(), "")
-        } else {
-            let cursor = edit.text.cursor();
-            (
-                edit.text.text().get(..cursor).unwrap_or_default(),
-                edit.text.text().get(cursor..).unwrap_or_default(),
-            )
-        };
+        let parts = edit.text.split_for_display();
         row.child(
             div()
                 .id("annotation-layer-name")
@@ -683,79 +731,84 @@ impl AnnotationPanel {
                 .child(
                     div()
                         .flex_none()
-                        .when(edit.select_all, |el| el.bg(theme::ACCENT))
-                        .child(before.to_owned()),
+                        .when(parts.all_selected, |el| el.bg(theme::ACCENT))
+                        .child(parts.before.to_owned()),
                 )
-                .when(!edit.select_all, |el| {
+                .when(!parts.all_selected, |el| {
                     el.child(div().flex_none().w(px(1.)).h(px(14.)).bg(theme::TEXT))
                 })
-                .child(div().flex_none().child(after.to_owned())),
+                .child(div().flex_none().child(parts.after.to_owned())),
         )
         .child(
             Button::new("save-annotation-name")
                 .compact()
                 .label("Save")
-                .disabled(edit.text.text().trim().is_empty())
-                .on_click(cx.listener(|panel, _, _, cx| panel.commit_rename(cx))),
+                .disabled(edit.text.get_text().trim().is_empty())
+                .on_click(cx.listener(|panel, _, window, cx| panel.commit_rename(window, cx))),
         )
         .child(
             Button::new("cancel-annotation-rename")
                 .variant(ButtonVariant::Ghost)
                 .icon(Icon::x(), "Cancel rename")
                 .tooltip_text("Cancel rename")
-                .on_click(cx.listener(|panel, _, _, cx| {
-                    panel.rename = None;
-                    cx.notify();
+                .on_click(cx.listener(|panel, _, window, cx| {
+                    panel.finish_cancel_rename(window, cx);
                 })),
         )
     }
 
     /// Build the list and creation controls for the displayed grid's layers.
     fn render_layers(&self, cx: &Context<Self>) -> Div {
-        let keys: Vec<_> = self
-            .snapshot
-            .layers
-            .iter()
-            .map(|layer| layer.target.layer)
-            .collect();
+        let layers = self
+            .get_snapshot()
+            .map_or(&[][..], |snapshot| snapshot.layers.as_slice());
+        let selected_target = self
+            .get_snapshot()
+            .and_then(|snapshot| snapshot.selected.as_ref())
+            .map(|selected| selected.target);
+        let keys: Vec<_> = layers.iter().map(|layer| layer.target.get_key()).collect();
         self.layer_focus.sync(&keys, cx);
 
         let list = tool_panel::list("annotation-layers", &self.layers_scroll)
             .role(Role::RadioGroup)
             .on_key_down(cx.listener(Self::navigate_layers))
-            .when(self.snapshot.layers.is_empty(), |el| {
+            .when(layers.is_empty(), |el| {
                 el.child(tool_panel::empty("No annotation layers"))
             })
             .children(
-                self.snapshot
-                    .layers
+                layers
                     .iter()
-                    .map(|layer| self.render_layer_row(layer, cx)),
+                    .map(|layer| self.render_layer_row(layer, selected_target, cx)),
             );
 
         let create_buttons = tool_panel::file_actions().children(
             [
-                (AnnotationLayerKind::Counts, "Count layer"),
-                (AnnotationLayerKind::Traces, "Trace layer"),
+                (
+                    AnnotationLayerKind::Counts,
+                    "create-count-layer",
+                    "Count layer",
+                ),
+                (
+                    AnnotationLayerKind::Traces,
+                    "create-trace-layer",
+                    "Trace layer",
+                ),
             ]
-            .map(|(kind, label)| {
-                Button::new(label)
+            .map(|(kind, id, label)| {
+                Button::new(id)
                     .compact()
                     .flex_1()
                     .min_w_0()
                     .child(Icon::plus())
                     .label(label)
-                    .disabled(self.target.is_none())
+                    .disabled(self.frame.is_none())
                     .on_click(cx.listener(move |panel, _, _, _| {
                         panel.send(AnnotationCommand::CreateLayer(kind));
                     }))
             }),
         );
 
-        let convert_target = self
-            .get_selected_layer()
-            .filter(|layer| matches!(layer.target.layer, AnnotationLayerKey::Generated(_)))
-            .map(|layer| layer.target);
+        let convert_target = selected_target.and_then(AnnotationLayerTarget::as_generated);
 
         tool_panel::section("Layers")
             .child(list)
@@ -766,7 +819,7 @@ impl AnnotationPanel {
                         .compact()
                         .w_full()
                         .label("Convert to manual")
-                        .disabled(!self.output_current)
+                        .disabled(!self.is_output_current())
                         .on_click(cx.listener(move |panel, _, _, _| {
                             panel.send(AnnotationCommand::ConvertToManual(target));
                         })),
@@ -777,34 +830,40 @@ impl AnnotationPanel {
     /// Build the count layer section: count types and marker review list.
     fn render_counts_section(
         &self,
-        target: AnnotationLayerTarget,
+        layer: &AnnotationLayerSummary,
         types: &[CountTypeSummary],
         active_type: Option<u16>,
         counts: &HashMap<u16, Vec<CountData>>,
         review_index: Option<usize>,
         cx: &Context<Self>,
     ) -> Div {
-        let editable = matches!(target.layer, AnnotationLayerKey::Manual(_));
         let marker_count = active_type
             .and_then(|id| counts.get(&id))
             .map_or(0, Vec::len);
 
         tool_panel::section("Count types")
-            .child(self.render_count_types(target, types, active_type, counts, editable, cx))
+            .child(self.render_count_types(layer, types, active_type, counts, cx))
             .child(div().h(px(1.)).bg(theme::BORDER_MUTED))
-            .child(self.render_count_markers(target, active_type, marker_count, review_index, cx))
+            .child(self.render_count_markers(
+                layer.target,
+                active_type,
+                marker_count,
+                review_index,
+                cx,
+            ))
     }
 
     /// Build the bordered count types list and its add-type action.
     fn render_count_types(
         &self,
-        target: AnnotationLayerTarget,
+        layer: &AnnotationLayerSummary,
         types: &[CountTypeSummary],
         active_type: Option<u16>,
         counts: &HashMap<u16, Vec<CountData>>,
-        editable: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let target = layer.target;
+        let editable = matches!(target, AnnotationLayerTarget::Manual(_));
         let ids: Vec<_> = types.iter().map(|kind| kind.id).collect();
         self.count_type_focus.sync(&ids, cx);
 
@@ -819,7 +878,7 @@ impl AnnotationPanel {
             .children(types.iter().map(|kind| {
                 let count = counts.get(&kind.id).map_or(0, Vec::len);
                 let selected = active_type == Some(kind.id);
-                self.render_count_type_row(target, kind, count, selected, editable, cx)
+                self.render_count_type_row(layer, kind, count, selected, editable, cx)
             }));
 
         div()
@@ -848,25 +907,16 @@ impl AnnotationPanel {
     /// Render one selectable count type row with color indicator, count, and visibility.
     fn render_count_type_row(
         &self,
-        target: AnnotationLayerTarget,
+        layer: &AnnotationLayerSummary,
         kind: &CountTypeSummary,
         count: usize,
         selected: bool,
         editable: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let target = layer.target;
         let id = kind.id;
         let color: Rgba = get_count_type_color(id).into();
-        let visibility_label = if kind.visible {
-            "Hide count type"
-        } else {
-            "Show count type"
-        };
-        let eye_icon = if kind.visible {
-            Icon::eye_open()
-        } else {
-            Icon::eye_closed().color(theme::TEXT_MUTED)
-        };
 
         div().flex().flex_col().flex_none().min_w_0().child(
             tool_panel::row()
@@ -887,8 +937,9 @@ impl AnnotationPanel {
                 })
                 .hover(|style| style.bg(theme::SURFACE_ALT))
                 .focus_visible(|style| style.bg(theme::SURFACE_ALT))
-                .on_click(cx.listener(move |panel, _, _, cx| {
+                .on_click(cx.listener(move |panel, _, window, cx| {
                     cx.stop_propagation();
+                    panel.count_type_focus.focus(id, window, cx);
                     panel.send(AnnotationCommand::Edit {
                         target,
                         edit: AnnotationEdit::SelectCountType(id),
@@ -924,31 +975,59 @@ impl AnnotationPanel {
                         .child(count.to_string()),
                 )
                 .when(editable, |row| {
-                    row.child(
-                        Button::new(("show-count-type", u64::from(id)))
-                            .variant(ButtonVariant::Ghost)
-                            .icon(eye_icon, visibility_label)
-                            .tooltip_text(visibility_label)
-                            .on_click(cx.listener(move |panel, _, _, _| {
-                                panel.send(AnnotationCommand::Edit {
-                                    target,
-                                    edit: AnnotationEdit::ToggleCountTypeVisibility(id),
-                                });
-                            })),
-                    )
-                    .child(
-                        Button::new(("delete-count-type", u64::from(id)))
-                            .variant(ButtonVariant::Delete)
-                            .tooltip_text("Delete count type")
-                            .aria_label("Delete count type")
-                            .on_click(cx.listener(move |panel, _, _, _| {
-                                panel.send(AnnotationCommand::Edit {
-                                    target,
-                                    edit: AnnotationEdit::DeleteCountType(id),
-                                });
-                            })),
-                    )
+                    Self::append_count_type_actions(row, layer, kind, cx)
                 }),
+        )
+    }
+
+    /// Append visibility and deletion buttons to an editable count type row.
+    fn append_count_type_actions(
+        row: Stateful<Div>,
+        layer: &AnnotationLayerSummary,
+        kind: &CountTypeSummary,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let target = layer.target;
+        let has_records = layer.has_records;
+        let id = kind.id;
+        let delete_name = kind.name.clone();
+        let visibility_label = if kind.visible {
+            "Hide count type"
+        } else {
+            "Show count type"
+        };
+        let eye_icon = if kind.visible {
+            Icon::eye_open()
+        } else {
+            Icon::eye_closed().color(theme::TEXT_MUTED)
+        };
+        row.child(
+            Button::new(("show-count-type", u64::from(id)))
+                .variant(ButtonVariant::Ghost)
+                .icon(eye_icon, visibility_label)
+                .tooltip_text(visibility_label)
+                .on_click(cx.listener(move |panel, _, _, _| {
+                    panel.send(AnnotationCommand::Edit {
+                        target,
+                        edit: AnnotationEdit::ToggleCountTypeVisibility(id),
+                    });
+                })),
+        )
+        .child(
+            Button::new(("delete-count-type", u64::from(id)))
+                .variant(ButtonVariant::Delete)
+                .tooltip_text("Delete count type")
+                .aria_label("Delete count type")
+                .on_click(cx.listener(move |panel, _, window, cx| {
+                    panel.confirm_delete_count_type(
+                        target,
+                        id,
+                        delete_name.clone(),
+                        has_records,
+                        window,
+                        cx,
+                    );
+                })),
         )
     }
 
@@ -991,11 +1070,11 @@ impl AnnotationPanel {
             )
             .children(
                 [
-                    (false, "Prev", "Previous count (←)"),
-                    (true, "Next", "Next count (→)"),
+                    (false, "prev-count", "Prev", "Previous count (←)"),
+                    (true, "next-count", "Next", "Next count (→)"),
                 ]
-                .map(|(forward, text, tooltip)| {
-                    Button::new(text)
+                .map(|(forward, id, text, tooltip)| {
+                    Button::new(id)
                         .variant(ButtonVariant::Ghost)
                         .compact()
                         .label(text)
@@ -1025,30 +1104,35 @@ impl AnnotationPanel {
         marker_count: usize,
         cx: &Context<Self>,
     ) -> Div {
-        let Some(type_id) = active_type.filter(|_| marker_count > 0) else {
-            return div()
+        let box_el = || {
+            div()
                 .w_full()
                 .min_w_0()
+                .overflow_hidden()
                 .border_1()
                 .border_color(theme::BORDER)
                 .rounded_md()
                 .bg(theme::SURFACE_DEEP)
-                .child(tool_panel::empty("No counts on this plane"));
+        };
+        let Some(type_id) = active_type.filter(|_| marker_count > 0) else {
+            return box_el().child(tool_panel::empty("No counts on this plane"));
         };
 
-        let editable = matches!(target.layer, AnnotationLayerKey::Manual(_));
-        let dot_color: Rgba = get_count_type_color(type_id).into();
-        let list_height =
-            f32::from(Pixels::from(marker_count.min(MAX_VISIBLE_COUNT_ROWS))) * COUNT_ROW_HEIGHT;
+        let list_context = CountMarkerListContext {
+            target,
+            type_id,
+            dot_color: get_count_type_color(type_id).into(),
+            editable: matches!(target, AnnotationLayerTarget::Manual(_)),
+        };
+        let visible_rows = u16::try_from(marker_count.min(MAX_VISIBLE_COUNT_ROWS)).unwrap_or(0);
+        let list_height = f32::from(visible_rows) * COUNT_ROW_HEIGHT;
 
-        div()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .border_1()
-            .border_color(theme::BORDER)
-            .rounded_md()
-            .bg(theme::SURFACE_DEEP)
+        box_el()
+            .on_scroll_wheel(move |_, _, cx| {
+                if marker_count > MAX_VISIBLE_COUNT_ROWS {
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 uniform_list(
                     "annotation-count-records",
@@ -1058,24 +1142,24 @@ impl AnnotationPanel {
                             counts,
                             review_index,
                             ..
-                        }) = &panel.snapshot.details
+                        }) = panel
+                            .get_snapshot()
+                            .and_then(|snapshot| snapshot.selected.as_ref())
+                            .map(|selected| &selected.details)
                         else {
                             return Vec::new();
                         };
-                        let Some(markers) = counts.get(&type_id) else {
+                        let Some(markers) = counts.get(&list_context.type_id) else {
                             return Vec::new();
                         };
                         range
                             .filter_map(|index| {
                                 let marker = markers.get(index)?;
                                 Some(Self::render_count_marker_row(
-                                    target,
-                                    type_id,
+                                    list_context,
                                     index,
                                     marker,
-                                    dot_color,
                                     *review_index == Some(index),
-                                    editable,
                                     cx,
                                 ))
                             })
@@ -1089,19 +1173,12 @@ impl AnnotationPanel {
             )
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "Keep count marker row data and interaction state together"
-    )]
     /// Render one count marker row with index, coordinates, and optional delete button.
     fn render_count_marker_row(
-        target: AnnotationLayerTarget,
-        type_id: u16,
+        list: CountMarkerListContext,
         index: usize,
         marker: &CountData,
-        dot_color: Rgba,
         selected: bool,
-        editable: bool,
         cx: &Context<Self>,
     ) -> Div {
         let (x, y) = marker.position;
@@ -1117,11 +1194,15 @@ impl AnnotationPanel {
                     theme::SURFACE_DEEP
                 })
                 .hover(|style| style.bg(theme::SURFACE_ALT))
-                .on_click(cx.listener(move |panel, _, _, cx| {
+                .on_click(cx.listener(move |panel, _, window, cx| {
                     cx.stop_propagation();
+                    panel.focus_handle.focus(window, cx);
                     panel.send(AnnotationCommand::Edit {
-                        target,
-                        edit: AnnotationEdit::ReviewCount { type_id, index },
+                        target: list.target,
+                        edit: AnnotationEdit::ReviewCount {
+                            type_id: list.type_id,
+                            index,
+                        },
                     });
                 }))
                 .child(
@@ -1129,7 +1210,7 @@ impl AnnotationPanel {
                         .flex_none()
                         .size(px(6.))
                         .rounded_full()
-                        .bg(dot_color),
+                        .bg(list.dot_color),
                 )
                 .child(
                     div()
@@ -1149,7 +1230,7 @@ impl AnnotationPanel {
                         .text_xs()
                         .child(format!("({x}, {y})")),
                 )
-                .when(editable, |row| {
+                .when(list.editable, |row| {
                     row.child(
                         Button::new(("delete-count", index))
                             .variant(ButtonVariant::Delete)
@@ -1157,8 +1238,11 @@ impl AnnotationPanel {
                             .aria_label("Delete count")
                             .on_click(cx.listener(move |panel, _, _, _| {
                                 panel.send(AnnotationCommand::Edit {
-                                    target,
-                                    edit: AnnotationEdit::DeleteCount { type_id, index },
+                                    target: list.target,
+                                    edit: AnnotationEdit::DeleteCount {
+                                        type_id: list.type_id,
+                                        index,
+                                    },
                                 });
                             })),
                     )
@@ -1288,18 +1372,16 @@ impl AnnotationPanel {
 impl Render for AnnotationPanel {
     /// Present the layer list and current-plane count or trace controls.
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let records = self
-            .get_selected_layer()
-            .zip(self.snapshot.details.as_ref());
+        let mut content = tool_panel::panel().child(self.render_layers(cx));
 
-        let mut content = tool_panel::panel()
-            .when_some(self.error.clone(), |panel, error| {
-                panel.child(Self::render_error_banner(error, cx))
-            })
-            .child(self.render_layers(cx));
-
-        if let Some((layer, records)) = records {
-            match records {
+        if let Some(snapshot) = self.get_snapshot()
+            && let Some(selected) = &snapshot.selected
+            && let Some(layer) = snapshot
+                .layers
+                .iter()
+                .find(|layer| layer.target == selected.target)
+        {
+            match &selected.details {
                 AnnotationDetails::Counts {
                     types,
                     active_type,
@@ -1307,7 +1389,7 @@ impl Render for AnnotationPanel {
                     review_index,
                 } => {
                     content = content.child(self.render_counts_section(
-                        layer.target,
+                        layer,
                         types,
                         *active_type,
                         counts,
@@ -1316,7 +1398,7 @@ impl Render for AnnotationPanel {
                     ));
                 }
                 AnnotationDetails::Traces(traces) => {
-                    let editable = matches!(layer.target.layer, AnnotationLayerKey::Manual(_));
+                    let editable = matches!(layer.target, AnnotationLayerTarget::Manual(_));
                     if editable {
                         content = content.child(self.render_draft_segments_section(
                             layer.target,
@@ -1336,10 +1418,31 @@ impl Render for AnnotationPanel {
 
         div()
             .id("annotations-panel")
-            .on_key_down(cx.listener(|panel, event, _, cx| {
-                if panel.rename.is_none()
-                    && let Some(command) = annotation_shortcut(&panel.snapshot, event)
+            .track_focus(&self.focus_handle)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|panel, _, window, cx| {
+                    if !window.default_prevented() {
+                        panel.focus_handle.focus(window, cx);
+                    }
+                }),
+            )
+            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, _, cx| {
+                if panel.rename.is_some() {
+                    return;
+                }
+                let Some(snapshot) = panel.get_snapshot() else {
+                    return;
+                };
+                if !event.keystroke.modifiers.modified()
+                    && event.keystroke.key == "escape"
+                    && snapshot.mode.is_some()
                 {
+                    panel.send(AnnotationCommand::SetMode(None));
+                    cx.stop_propagation();
+                    return;
+                }
+                if let Some(command) = resolve_annotation_shortcut(snapshot, event) {
                     panel.send(command);
                     cx.stop_propagation();
                 }
@@ -1361,13 +1464,14 @@ impl Render for AnnotationPanel {
 }
 
 /// Recognize review and trace shortcuts in the canvas or annotation panel.
-pub fn annotation_shortcut(
+pub fn resolve_annotation_shortcut(
     snapshot: &AnnotationSnapshot,
     event: &KeyDownEvent,
 ) -> Option<AnnotationCommand> {
-    let target = snapshot.selected?;
+    let selected = snapshot.selected.as_ref()?;
+    let target = selected.target;
     let key = &event.keystroke;
-    let edit = match snapshot.details.as_ref()? {
+    let edit = match &selected.details {
         AnnotationDetails::Counts {
             active_type,
             counts,
@@ -1388,8 +1492,10 @@ pub fn annotation_shortcut(
         AnnotationDetails::Traces(traces)
             if key.modifiers.platform
                 && !key.modifiers.shift
+                && !key.modifiers.alt
+                && !key.modifiers.control
                 && key.key == "c"
-                && matches!(target.layer, AnnotationLayerKey::Manual(_))
+                && matches!(target, AnnotationLayerTarget::Manual(_))
                 && !traces.current_path_segments.is_empty() =>
         {
             AnnotationEdit::CommitPath
@@ -1399,11 +1505,27 @@ pub fn annotation_shortcut(
     Some(AnnotationCommand::Edit { target, edit })
 }
 
+/// Queue an annotation command with the frame captured before any file or confirmation dialog.
+pub fn send_annotation_command(
+    sender: &CommandSender,
+    target: CanvasTarget,
+    command: AnnotationCommand,
+) {
+    let _ = sender.send(PipelineCommand::Annotations {
+        target,
+        command,
+        reply: oneshot::channel().0,
+    });
+}
+
 /// Return the reviewed row index for a count layer.
 const fn get_review_index(snapshot: &AnnotationSnapshot) -> Option<usize> {
-    match &snapshot.details {
-        Some(AnnotationDetails::Counts { review_index, .. }) => *review_index,
-        _ => None,
+    match &snapshot.selected {
+        Some(selected) => match &selected.details {
+            AnnotationDetails::Counts { review_index, .. } => *review_index,
+            AnnotationDetails::Traces(_) => None,
+        },
+        None => None,
     }
 }
 
@@ -1419,15 +1541,6 @@ fn format_layer_id(key: AnnotationLayerKey) -> String {
             )
         }
     }
-}
-
-/// Add new name text, replacing the selected name if appropriate.
-fn insert_name_text(rename: &mut RenameLayer, text: &str) {
-    if rename.select_all {
-        rename.text = TextBuffer::default();
-        rename.select_all = false;
-    }
-    rename.text.insert(text);
 }
 
 /// Build a trace segment row with optional indentation and deletion button.
@@ -1472,13 +1585,4 @@ const fn get_kind_label(kind: AnnotationLayerKind) -> &'static str {
         AnnotationLayerKind::Counts => "Counts",
         AnnotationLayerKind::Traces => "Traces",
     }
-}
-
-/// Queue an operation with the frame captured before any file or confirmation dialog.
-fn send_command(sender: &CommandSender, target: CanvasTarget, command: AnnotationCommand) {
-    let _ = sender.send(PipelineCommand::Annotations {
-        target,
-        command,
-        reply: oneshot::channel().0,
-    });
 }
