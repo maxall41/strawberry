@@ -81,7 +81,7 @@ pub trait ToolBackend: Send + Sync {
         Ok(result)
     }
 
-    /// Contribute or transform layers after resolving this stage's image work.
+    /// Contribute or transform annotation layers after resolving this stage's image work.
     fn process_annotations(
         &self,
         _data: &mut PipelineData,

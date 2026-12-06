@@ -59,7 +59,7 @@ pub struct Pipeline {
     gesture_owner: Option<GestureOwner>,
     /// Manual annotation layers and interaction state for this image load.
     annotation_editor: AnnotationEditor,
-    /// Input geometry from each segmentation stage in the last successful pass.
+    /// Input geometry for each segmentation tool; used to validate that brush gestures target the grid the segmentation tool receives.
     segmentation_inputs: HashMap<ToolId, SegmentationInput>,
     /// Whether overlays are currently dirty and need to be resent to the client.
     overlays_dirty: bool,
@@ -941,6 +941,7 @@ impl Pipeline {
             self.report_error("Canvas input failed", &error);
         }
     }
+
     /// Log an error and publish it as frontend feedback.
     fn report_error(&self, context: &str, error: &anyhow::Error) {
         eprintln!("{context}: {error:#}");
@@ -948,6 +949,7 @@ impl Pipeline {
             .output_sender
             .send(FrontendMessage::error(format!("{context}: {error:#}")));
     }
+
     /// Mark output stale and discard every tool output cache.
     fn invalidate_output(&mut self) {
         self.output_is_current = false;
@@ -955,6 +957,7 @@ impl Pipeline {
             tool.invalidate_cached_output();
         }
     }
+
     /// Reject GPU failures and invalidate output before returning an error.
     fn ensure_no_stage_gpu_errors(&mut self, operation: &str) -> anyhow::Result<()> {
         if let Some(error) = self.gpu.take_uncaptured_error() {
@@ -967,6 +970,7 @@ impl Pipeline {
         }
         Ok(())
     }
+
     /// Drain uncaptured GPU errors and report them after invalidating output.
     fn ensure_no_remaining_gpu_errors(&mut self) {
         while let Some(error) = self.gpu.take_uncaptured_error() {
@@ -975,11 +979,13 @@ impl Pipeline {
             self.finish_pipeline_activity();
         }
     }
+
     /// Tell the frontend that pipeline activity has ended, including background overlay work.
     fn finish_pipeline_activity(&mut self) {
         self.overlay_activity_shown = false;
         let _ = self.output_sender.send(FrontendMessage::PipelineFinished);
     }
+
     /// Show a tool's background overlay work as pipeline activity, as when it ran inside a
     /// pipeline stage, and end the activity once no enabled tool has overlay work pending.
     fn publish_overlay_activity(&mut self) {
@@ -1007,12 +1013,14 @@ impl Pipeline {
             _ => {}
         }
     }
+
     /// Publish the merged tool overlays to the frontend.
     fn publish_overlays(&self) {
         let _ = self
             .output_sender
             .send(FrontendMessage::ReturnOverlays(self.collect_overlays()));
     }
+
     /// Warn once about every selected channel that left its tool's input since the last
     /// warning, naming the tool as the sidebar does when only one lost channels.
     fn publish_lost_channels_warning(&mut self) {
@@ -1037,6 +1045,7 @@ impl Pipeline {
             .output_sender
             .send(FrontendMessage::LostChannelsWarning(text));
     }
+
     /// Publish tool events, lost-channel warnings, watched state changes, and updated overlays.
     fn publish_events(&mut self) {
         for (id, tool) in &mut self.tool_manager.tools {
@@ -1059,6 +1068,7 @@ impl Pipeline {
             self.publish_overlays();
         }
     }
+
     /// Poll background work, reconcile tool changes, and run pending processing.
     async fn flush_processing(&mut self, pending: &mut PendingProcessing) -> anyhow::Result<()> {
         for tool in self.tool_manager.tools.values_mut() {
