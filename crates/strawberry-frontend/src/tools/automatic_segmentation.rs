@@ -291,6 +291,7 @@ impl AutomaticSegmentationView {
         let parts = draft.split_for_display();
         div()
             .id("class-editor")
+            .key_context("TextInput")
             .track_focus(&self.base.focus_handle)
             .flex()
             .items_center()
@@ -480,8 +481,11 @@ impl AutomaticSegmentationView {
                                         return;
                                     }
                                     cx.stop_propagation();
-                                    this.class_edit =
-                                        Some((id, false, InlineTextBuffer::new_selected(name.clone())));
+                                    this.class_edit = Some((
+                                        id,
+                                        false,
+                                        InlineTextBuffer::new_selected(name.clone()),
+                                    ));
                                     this.base.focus_handle.focus(window, cx);
                                     cx.notify();
                                 },

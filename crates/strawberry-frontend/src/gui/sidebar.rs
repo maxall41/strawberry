@@ -2,33 +2,32 @@ use std::{collections::HashMap, rc::Rc};
 
 use gpui::{
     AnyElement, AnyView, App, Bounds, Context, Div, DragMoveEvent, EventEmitter, FocusHandle,
-    Focusable, FontWeight, KeyBinding, MouseButton, Pixels, Point, Render, ScrollHandle, Window,
-    div, prelude::*, px,
+    Focusable, FontWeight, MouseButton, Pixels, Point, Render, ScrollHandle, Window, div,
+    prelude::*, px,
 };
 use rfd::FileDialog;
 use strawberry_types::{
-    BackendToolType, ChannelSelection, ChannelSet, CommandSender, PipelineCommand, PipelineState,
-    ToolChannels, ToolId, ToolSummary, describe_channel, describe_lost_channels,
-    get_tool_instance_labels,
+    BackendToolType, ChannelSelection, ChannelSet, CommandSender, CompositorMessage,
+    DecomposerMessage, PipelineCommand, PipelineObjectMessage, PipelineState, ToolChannels, ToolId,
+    ToolSummary, describe_channel, describe_lost_channels, get_tool_instance_labels,
 };
 
 use super::{
     Button, ButtonVariant, ToggleButton,
-    actions::actions,
     busy::BusyOverlay,
     icon::Icon,
-    theme, tool_panel,
+    theme,
+    tool_panel::{self, ListDirection},
     tool_picker::{ToolChoice, ToolPicker, ToolPickerEvent},
     tooltip::TooltipView,
 };
+use crate::shortcuts::{ToggleSelectedToolEnabled, get_shortcut_keys};
 
 pub type PanelFactory = Rc<dyn Fn(ToolId, &mut Window, &mut App) -> ToolPanel>;
 const SLOT_HEIGHT: f32 = 8.0;
 const KEY_CONTEXT: &str = "ToolSidebar";
 /// Wide enough for a two-digit channel label, so toggles line up in columns as they wrap.
 const CHANNEL_TOGGLE_WIDTH: f32 = 44.0;
-
-actions!([ToggleSelectedToolEnabled]);
 
 pub struct ToolPanel {
     pub view: AnyView,
@@ -141,11 +140,6 @@ impl ToolSidebar {
             }
         })
         .detach();
-        cx.bind_keys([KeyBinding::new(
-            "cmd-t",
-            ToggleSelectedToolEnabled,
-            Some(KEY_CONTEXT),
-        )]);
         Self {
             tools: Vec::new(),
             instances: HashMap::new(),
@@ -196,6 +190,12 @@ impl ToolSidebar {
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
+    /// Remove the selected tool, if one is selected.
+    pub fn remove_selected_tool(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tool) = self.get_selected_tool() {
+            self.remove_tool(tool.id, window, cx);
+        }
+    }
     /// Queue an enabled-state change for a tool instance.
     fn set_tool_enabled(&self, id: ToolId, enabled: bool) {
         let _ = self
@@ -203,20 +203,85 @@ impl ToolSidebar {
             .send(PipelineCommand::SetEnabled { id, enabled });
     }
 
-    /// Flip the enabled state of the selected tool, for the ⌘T shortcut.
-    fn toggle_selected_tool_enabled(
-        &mut self,
-        _: &ToggleSelectedToolEnabled,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-        if let Some(tool) = self
-            .state
-            .selected_tool
-            .and_then(|id| self.state.tools.iter().find(|tool| tool.id == id))
-        {
+    /// Return the summary of the selected tool, if one is selected.
+    pub fn get_selected_tool(&self) -> Option<&ToolSummary> {
+        let id = self.state.selected_tool?;
+        self.state.tools.iter().find(|tool| tool.id == id)
+    }
+
+    /// Flip the enabled state of the selected tool.
+    pub fn toggle_selected_tool_enabled(&self) {
+        if let Some(tool) = self.get_selected_tool() {
             self.set_tool_enabled(tool.id, !tool.is_enabled);
         }
+    }
+
+    /// Select the tool at `index` in pipeline order, scroll it into view, and reveal the sidebar.
+    pub fn select_tool_at(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(tool) = self.state.tools.get(index) else {
+            return;
+        };
+        let _ = self.sender.send(PipelineCommand::SelectTool(Some(tool.id)));
+        self.scroll.scroll_to_item(index);
+        self.reveal(cx);
+    }
+
+    /// Select the tool after or before the selected one, wrapping at either end.
+    pub fn select_adjacent_tool(&mut self, direction: ListDirection, cx: &mut Context<Self>) {
+        let current = self
+            .state
+            .selected_tool
+            .and_then(|id| self.state.tools.iter().position(|tool| tool.id == id));
+        if let Some(index) = tool_panel::next_list_index(current, self.state.tools.len(), direction)
+        {
+            self.select_tool_at(index, cx);
+        }
+    }
+
+    /// Turn one input channel of the selected tool on or off, if that tool takes a channel
+    /// selection and its input has the channel.
+    pub fn toggle_selected_tool_channel(&self, channel: usize) {
+        let Some(tool) = self.get_selected_tool() else {
+            return;
+        };
+        let channel_count = tool
+            .channels
+            .as_ref()
+            .and_then(ToolChannels::get_input_channel_count);
+        if channel_count.is_some_and(|count| channel < count) {
+            self.toggle_tool_channel(tool.id, channel);
+        }
+    }
+
+    /// Turn one channel of the selected tool on or off, if that tool is a Compositor or
+    /// Decomposer.
+    pub fn toggle_selected_composite_channel(&self, channel: usize) {
+        let Some(tool) = self.get_selected_tool() else {
+            return;
+        };
+        let Ok(channel) = u16::try_from(channel) else {
+            return;
+        };
+        let message = match tool.kind {
+            BackendToolType::Compositor => PipelineObjectMessage::CompositorMessage(
+                CompositorMessage::ToggleVisibility(channel),
+            ),
+            BackendToolType::Decomposer => PipelineObjectMessage::DecomposerMessage(
+                DecomposerMessage::ToggleVisibility(channel),
+            ),
+            _ => return,
+        };
+        let _ = self.sender.send(PipelineCommand::ToolMessage {
+            id: tool.id,
+            message,
+        });
+    }
+
+    /// Queue a change to whether a tool processes one of its input channels.
+    fn toggle_tool_channel(&self, id: ToolId, channel: usize) {
+        let _ = self
+            .sender
+            .send(PipelineCommand::ToggleToolChannel { id, channel });
     }
 
     /// Show or hide a tool's channel toggles.
@@ -484,9 +549,8 @@ impl ToolSidebar {
     ) -> Div {
         let id = summary.id;
         let enabled = summary.is_enabled;
-        // Focus stays inside the card so ⌘T reaches the sidebar after a click on the switch,
-        // which takes no focus itself. Buttons stop mouse-down propagation, so selection
-        // happens in the capture phase.
+        // Focus stays inside the card after a click on the switch, which takes no focus itself.
+        // Buttons stop mouse-down propagation, so selection happens in the capture phase.
         let focus = tool
             .panel
             .as_ref()
@@ -509,7 +573,7 @@ impl ToolSidebar {
                     enabled,
                     move |this: &mut Self, _, _, _| this.set_tool_enabled(id, !enabled),
                 )
-                .with_keyboard_shortcut("⌘T")
+                .with_keyboard_shortcut(get_shortcut_keys(&ToggleSelectedToolEnabled))
                 .with_no_margin()
                 .render(cx),
             )
@@ -536,6 +600,15 @@ impl ToolSidebar {
         if self.add_menu.take().is_some() {
             self.focus_handle.focus(window, cx);
             cx.notify();
+        } else {
+            self.open_add_menu(window, cx);
+        }
+    }
+
+    /// Open the add-tool picker and focus its query, or refocus it if it is already open.
+    pub fn open_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(menu) = &self.add_menu {
+            menu.read(cx).focus_handle(cx).focus(window, cx);
             return;
         }
         let menu = cx.new(|cx| ToolPicker::new(self.available_tools(), cx));
@@ -615,7 +688,6 @@ impl Render for ToolSidebar {
             .min_h_0()
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::toggle_selected_tool_enabled))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if this.add_menu.take().is_some() {
                     this.focus_handle.focus(window, cx);
@@ -828,9 +900,7 @@ fn render_channel_toggles(
                 .selected(processed.contains(channel))
                 .label(describe_channel(channel))
                 .on_click(cx.listener(move |this, _, _, _| {
-                    let _ = this
-                        .sender
-                        .send(PipelineCommand::ToggleToolChannel { id, channel });
+                    this.toggle_tool_channel(id, channel);
                 }))
         }))
 }

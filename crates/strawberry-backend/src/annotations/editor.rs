@@ -415,7 +415,11 @@ fn get_traces_mut(
 }
 
 /// Return markers of the requested type at the viewed position.
-pub(super) fn get_markers(counts: &CountAnnotations, position: Position, type_id: u16) -> &[CountData] {
+pub(super) fn get_markers(
+    counts: &CountAnnotations,
+    position: Position,
+    type_id: u16,
+) -> &[CountData] {
     counts
         .counts
         .get_position(position)
@@ -434,7 +438,9 @@ fn edit_counts(
             let id = (1..=u16::MAX)
                 .find(|id| !counts.types.contains_key(id))
                 .context("Too many count types")?;
-            counts.types.insert(id, CountType::new(format!("Type {id}")));
+            counts
+                .types
+                .insert(id, CountType::new(format!("Type {id}")));
             Ok(CountEditOutcome::SelectedType(id))
         }
         AnnotationEdit::DeleteCountType(id) => {

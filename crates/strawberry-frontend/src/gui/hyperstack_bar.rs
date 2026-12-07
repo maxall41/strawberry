@@ -5,6 +5,7 @@ use strawberry_types::{Coordinates, Dimension, Shape};
 use super::{
     slider::{Slider, SliderEvent},
     theme,
+    tool_panel::{ListDirection, next_list_index},
     value_control::{ValueControl, ValueControlConfig, ValueControlEvent},
     workspace::{STATUS_BAR_PADDING, STATUS_BAR_ROW_HEIGHT, status_bar_height},
 };
@@ -173,6 +174,26 @@ impl HyperstackBar {
             });
         }
         cx.notify();
+    }
+
+    /// Move the view to the next or previous image along `dimension`, wrapping at either end,
+    /// and report the selection.
+    pub fn step_view(
+        &self,
+        dimension: Dimension,
+        direction: ListDirection,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.coordinates.get(dimension);
+        let extent = self.shape.get_extent(dimension);
+        let Some(index) =
+            next_list_index(Some(current), extent, direction).filter(|&index| index != current)
+        else {
+            return;
+        };
+        if let Some((_, control)) = self.controls.iter().find(|(d, _)| *d == dimension) {
+            control.update(cx, |control, cx| control.select_index(index, cx));
+        }
     }
 
     /// Return the number of rows shown, one per dimension holding several images.

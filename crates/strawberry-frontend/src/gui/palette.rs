@@ -43,8 +43,10 @@ impl CommandPalette {
         let Some(command) = self.commands.get(index) else {
             return;
         };
-        window.dispatch_action(command.action.boxed_clone(), cx);
+        // Close first, so an action that moves focus is not undone by the palette restoring
+        // the focus it took.
         cx.emit(PaletteDismissed);
+        window.dispatch_action(command.action.boxed_clone(), cx);
     }
 
     /// Handle keyboard shortcuts and navigation key presses.
@@ -85,7 +87,7 @@ impl Render for CommandPalette {
 
         let card = picker_surface()
             .id("command-palette-card")
-            .key_context("CommandPalette SearchPicker")
+            .key_context("CommandPalette SearchPicker TextInput")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &PickerPaste, _, cx| {
                 this.picker.paste(cx);

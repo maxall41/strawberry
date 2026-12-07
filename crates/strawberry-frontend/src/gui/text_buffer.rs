@@ -149,11 +149,17 @@ impl InlineTextBuffer {
         match stroke.key.as_str() {
             "enter" => InlineKeyOutcome::Submit,
             "escape" => InlineKeyOutcome::Cancel,
-            "a" if stroke.modifiers.platform && !stroke.modifiers.alt && !stroke.modifiers.control => {
+            "a" if stroke.modifiers.platform
+                && !stroke.modifiers.alt
+                && !stroke.modifiers.control =>
+            {
                 self.select_all = true;
                 InlineKeyOutcome::Handled
             }
-            "v" if stroke.modifiers.platform && !stroke.modifiers.alt && !stroke.modifiers.control => {
+            "v" if stroke.modifiers.platform
+                && !stroke.modifiers.alt
+                && !stroke.modifiers.control =>
+            {
                 if let Some(value) = clipboard_text {
                     let text = value.lines().next().unwrap_or_default();
                     self.insert_text(text);

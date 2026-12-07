@@ -76,7 +76,7 @@ impl ToolBackend for Compositor {
     fn handle_input(&mut self, message: ToolInput) -> anyhow::Result<()> {
         if let ToolInput::Message(PipelineObjectMessage::CompositorMessage(message)) = message {
             match message {
-                CompositorMessage::ToggleVisibility(value, channel_index) => {
+                CompositorMessage::ToggleVisibility(channel_index) => {
                     let mut mutated = self.state.enabled_channels.clone();
                     let index = usize::from(channel_index);
                     // Toggles kept for channels of an earlier, wider image are not shown, so
@@ -94,7 +94,7 @@ impl ToolBackend for Compositor {
                     }
 
                     if let Some(channel) = mutated.get_mut(index) {
-                        *channel = value;
+                        *channel = !*channel;
                     }
 
                     if mutated

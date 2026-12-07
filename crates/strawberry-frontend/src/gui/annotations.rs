@@ -20,9 +20,11 @@ use super::{
     icon::Icon,
     prompts::{ask_trace_draft_resolution, confirm_delete_count_type, confirm_delete_layer},
     text_buffer::{InlineKeyOutcome, InlineTextBuffer},
-    theme, tool_panel,
+    theme,
+    tool_panel::{self, ListDirection},
     tooltip::TooltipView,
 };
+use crate::shortcuts::{CommitPath, get_shortcut_keys};
 
 const COUNT_ROW_HEIGHT: f32 = 36.0;
 const MAX_VISIBLE_COUNT_ROWS: usize = 6;
@@ -109,7 +111,10 @@ impl AnnotationPanel {
         output_current: bool,
         cx: &mut Context<Self>,
     ) {
-        let previous_generation = self.frame.as_ref().map(|frame| frame.target.load_generation);
+        let previous_generation = self
+            .frame
+            .as_ref()
+            .map(|frame| frame.target.load_generation);
         if previous_generation != Some(target.load_generation) {
             self.rename = None;
         }
@@ -123,12 +128,8 @@ impl AnnotationPanel {
         }
         let old_snapshot = self.frame.as_ref().map(|frame| &frame.snapshot);
         let old_review = old_snapshot.and_then(|previous| get_review_index(previous));
-        let old_selected = old_snapshot.and_then(|previous| {
-            previous
-                .selected
-                .as_ref()
-                .map(|selected| selected.target)
-        });
+        let old_selected = old_snapshot
+            .and_then(|previous| previous.selected.as_ref().map(|selected| selected.target));
         let new_selected = snapshot.selected.as_ref().map(|selected| selected.target);
         if let Some(index) = get_review_index(&snapshot)
             && (old_review != Some(index) || old_selected != new_selected)
@@ -239,15 +240,13 @@ impl AnnotationPanel {
         cx: &mut Context<Self>,
     ) {
         let key = AnnotationLayerKey::Manual(target.id);
-        let keys: Vec<_> = self
-            .get_snapshot()
-            .map_or_default(|snapshot| {
-                snapshot
-                    .layers
-                    .iter()
-                    .map(|layer| layer.target.get_key())
-                    .collect()
-            });
+        let keys: Vec<_> = self.get_snapshot().map_or_default(|snapshot| {
+            snapshot
+                .layers
+                .iter()
+                .map(|layer| layer.target.get_key())
+                .collect()
+        });
         if keys.contains(&key) {
             self.layer_focus.focus(key, window, cx);
         } else {
@@ -306,13 +305,29 @@ impl AnnotationPanel {
     }
 
     /// Move layer selection with up and down arrow keys.
-    fn navigate_layers(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn navigate_layers(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.rename.is_some() {
             return;
         }
-        let Some(direction) = tool_panel::ListDirection::from_key(event) else {
-            return;
-        };
+        if let Some(direction) = ListDirection::from_key(event) {
+            self.select_adjacent_layer(direction, window, cx);
+            cx.stop_propagation();
+        }
+    }
+
+    /// Select and focus the layer above or below the focused or selected one, wrapping at
+    /// either end.
+    pub fn select_adjacent_layer(
+        &mut self,
+        direction: ListDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(snapshot) = self.get_snapshot() else {
             return;
         };
@@ -333,11 +348,41 @@ impl AnnotationPanel {
         let Some(&key) = keys.get(target) else {
             return;
         };
+        self.rename = None;
         self.send(AnnotationCommand::SelectLayer(key));
         self.layer_focus.focus(key, window, cx);
         self.layers_scroll.scroll_to_item(target);
-        cx.stop_propagation();
         cx.notify();
+    }
+
+    /// Start renaming the selected layer, if it is a manual layer.
+    pub fn begin_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(layer) = self.get_selected_layer() else {
+            return;
+        };
+        if let Some(target) = layer.target.as_manual() {
+            let name = layer.name.clone();
+            self.begin_rename(target, &name, window, cx);
+        }
+    }
+
+    /// Delete the selected layer, if it is a manual layer, confirming first when it holds data.
+    pub fn confirm_delete_selected_layer(&self, window: &Window, cx: &Context<Self>) {
+        if let Some(layer) = self.get_selected_layer()
+            && let Some(target) = layer.target.as_manual()
+        {
+            self.confirm_delete_layer(target, layer, window, cx);
+        }
+    }
+
+    /// Queue the command built from the displayed snapshot, if it applies.
+    fn send_from_snapshot(
+        &self,
+        build: impl FnOnce(&AnnotationSnapshot) -> Option<AnnotationCommand>,
+    ) {
+        if let Some(command) = self.get_snapshot().and_then(build) {
+            self.send(command);
+        }
     }
 
     /// Move active count type selection with up and down arrow keys.
@@ -348,7 +393,7 @@ impl AnnotationPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(direction) = tool_panel::ListDirection::from_key(event) else {
+        let Some(direction) = ListDirection::from_key(event) else {
             return;
         };
         let Some(AnnotationDetails::Counts {
@@ -361,9 +406,10 @@ impl AnnotationPanel {
             return;
         };
         let ids: Vec<_> = types.iter().map(|kind| kind.id).collect();
-        let current = self.count_type_focus.focused_index(&ids, window).or_else(|| {
-            active_type.and_then(|active| ids.iter().position(|&id| id == active))
-        });
+        let current = self
+            .count_type_focus
+            .focused_index(&ids, window)
+            .or_else(|| active_type.and_then(|active| ids.iter().position(|&id| id == active)));
         let Some(index) = tool_panel::next_list_index(current, ids.len(), direction) else {
             return;
         };
@@ -704,6 +750,7 @@ impl AnnotationPanel {
         row.child(
             div()
                 .id("annotation-layer-name")
+                .key_context("TextInput")
                 .track_focus(&self.rename_focus)
                 .flex()
                 .items_center()
@@ -808,20 +855,25 @@ impl AnnotationPanel {
             }),
         );
 
-        let convert_target = selected_target.and_then(AnnotationLayerTarget::as_generated);
+        let can_convert = selected_target
+            .and_then(AnnotationLayerTarget::as_generated)
+            .is_some();
 
         tool_panel::section("Layers")
             .child(list)
             .child(create_buttons)
-            .when_some(convert_target, |section, target| {
+            .when(can_convert, |section| {
                 section.child(
                     Button::new("convert-annotation-layer")
                         .compact()
                         .w_full()
                         .label("Convert to manual")
                         .disabled(!self.is_output_current())
-                        .on_click(cx.listener(move |panel, _, _, _| {
-                            panel.send(AnnotationCommand::ConvertToManual(target));
+                        .on_click(cx.listener(|panel, _, _, _| {
+                            let output_current = panel.is_output_current();
+                            panel.send_from_snapshot(|snapshot| {
+                                get_convert_to_manual_command(snapshot, output_current)
+                            });
                         })),
                 )
             })
@@ -894,11 +946,8 @@ impl AnnotationPanel {
                         .w_full()
                         .child(Icon::plus())
                         .label("Add type")
-                        .on_click(cx.listener(move |panel, _, _, _| {
-                            panel.send(AnnotationCommand::Edit {
-                                target,
-                                edit: AnnotationEdit::AddCountType,
-                            });
+                        .on_click(cx.listener(|panel, _, _, _| {
+                            panel.send_from_snapshot(get_add_count_type_command);
                         })),
                 )
             })
@@ -1081,9 +1130,8 @@ impl AnnotationPanel {
                         .tooltip_text(tooltip)
                         .disabled(marker_count == 0)
                         .on_click(cx.listener(move |panel, _, _, _| {
-                            panel.send(AnnotationCommand::Edit {
-                                target,
-                                edit: AnnotationEdit::NavigateCounts { forward },
+                            panel.send_from_snapshot(|snapshot| {
+                                get_count_navigation_command(snapshot, forward)
                             });
                         }))
                 }),
@@ -1285,12 +1333,12 @@ impl AnnotationPanel {
                 .w_full()
                 .label("Commit path")
                 .disabled(traces.current_path_segments.is_empty())
-                .tooltip_text("Commit segments to a path (⌘C)")
-                .on_click(cx.listener(move |panel, _, _, _| {
-                    panel.send(AnnotationCommand::Edit {
-                        target,
-                        edit: AnnotationEdit::CommitPath,
-                    });
+                .tooltip_text(get_shortcut_keys(&CommitPath).map_or_else(
+                    || "Commit segments to a path".to_owned(),
+                    |keys| format!("Commit segments to a path ({keys})"),
+                ))
+                .on_click(cx.listener(|panel, _, _, _| {
+                    panel.send_from_snapshot(get_commit_path_command);
                 })),
         )
     }
@@ -1427,26 +1475,6 @@ impl Render for AnnotationPanel {
                     }
                 }),
             )
-            .on_key_down(cx.listener(|panel, event: &KeyDownEvent, _, cx| {
-                if panel.rename.is_some() {
-                    return;
-                }
-                let Some(snapshot) = panel.get_snapshot() else {
-                    return;
-                };
-                if !event.keystroke.modifiers.modified()
-                    && event.keystroke.key == "escape"
-                    && snapshot.mode.is_some()
-                {
-                    panel.send(AnnotationCommand::SetMode(None));
-                    cx.stop_propagation();
-                    return;
-                }
-                if let Some(command) = resolve_annotation_shortcut(snapshot, event) {
-                    panel.send(command);
-                    cx.stop_propagation();
-                }
-            }))
             .size_full()
             .min_h_0()
             .flex()
@@ -1463,46 +1491,134 @@ impl Render for AnnotationPanel {
     }
 }
 
-/// Recognize review and trace shortcuts in the canvas or annotation panel.
-pub fn resolve_annotation_shortcut(
+/// Return the selected layer's target and details.
+fn get_selected_details(
     snapshot: &AnnotationSnapshot,
-    event: &KeyDownEvent,
-) -> Option<AnnotationCommand> {
+) -> Option<(AnnotationLayerTarget, &AnnotationDetails)> {
     let selected = snapshot.selected.as_ref()?;
-    let target = selected.target;
-    let key = &event.keystroke;
-    let edit = match &selected.details {
+    Some((selected.target, &selected.details))
+}
+
+/// Return the selected manual trace layer's target and traces on the displayed plane.
+fn get_selected_manual_traces(
+    snapshot: &AnnotationSnapshot,
+) -> Option<(AnnotationLayerTarget, &PositionTraces)> {
+    match get_selected_details(snapshot)? {
+        (target @ AnnotationLayerTarget::Manual(_), AnnotationDetails::Traces(traces)) => {
+            Some((target, traces))
+        }
+        _ => None,
+    }
+}
+
+/// Build the command that reviews the next or previous count of the active type, if it has any
+/// on the displayed plane.
+pub fn get_count_navigation_command(
+    snapshot: &AnnotationSnapshot,
+    forward: bool,
+) -> Option<AnnotationCommand> {
+    let (
+        target,
         AnnotationDetails::Counts {
             active_type,
             counts,
             ..
-        } if !key.modifiers.modified() => {
-            let count_type = active_type.as_ref()?;
-            if counts.get(count_type).is_none_or(Vec::is_empty) {
-                return None;
-            }
-            AnnotationEdit::NavigateCounts {
-                forward: match key.key.as_str() {
-                    "left" => false,
-                    "right" => true,
-                    _ => return None,
-                },
-            }
-        }
-        AnnotationDetails::Traces(traces)
-            if key.modifiers.platform
-                && !key.modifiers.shift
-                && !key.modifiers.alt
-                && !key.modifiers.control
-                && key.key == "c"
-                && matches!(target, AnnotationLayerTarget::Manual(_))
-                && !traces.current_path_segments.is_empty() =>
-        {
-            AnnotationEdit::CommitPath
-        }
-        _ => return None,
+        },
+    ) = get_selected_details(snapshot)?
+    else {
+        return None;
     };
-    Some(AnnotationCommand::Edit { target, edit })
+    if counts.get(active_type.as_ref()?).is_none_or(Vec::is_empty) {
+        return None;
+    }
+    Some(AnnotationCommand::Edit {
+        target,
+        edit: AnnotationEdit::NavigateCounts { forward },
+    })
+}
+
+/// Build the command that deletes the reviewed count, if the selected layer is manual.
+pub fn get_delete_reviewed_count_command(
+    snapshot: &AnnotationSnapshot,
+) -> Option<AnnotationCommand> {
+    let (target @ AnnotationLayerTarget::Manual(_), AnnotationDetails::Counts { active_type, .. }) =
+        get_selected_details(snapshot)?
+    else {
+        return None;
+    };
+    Some(AnnotationCommand::Edit {
+        target,
+        edit: AnnotationEdit::DeleteCount {
+            type_id: (*active_type)?,
+            index: get_review_index(snapshot)?,
+        },
+    })
+}
+
+/// Build the command that adds a count type, if the selected layer is a manual count layer.
+pub fn get_add_count_type_command(snapshot: &AnnotationSnapshot) -> Option<AnnotationCommand> {
+    match get_selected_details(snapshot)? {
+        (target @ AnnotationLayerTarget::Manual(_), AnnotationDetails::Counts { .. }) => {
+            Some(AnnotationCommand::Edit {
+                target,
+                edit: AnnotationEdit::AddCountType,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Build the command that makes the count type at `index` active in the selected count layer.
+pub fn get_select_count_type_command(
+    snapshot: &AnnotationSnapshot,
+    index: usize,
+) -> Option<AnnotationCommand> {
+    let (target, AnnotationDetails::Counts { types, .. }) = get_selected_details(snapshot)? else {
+        return None;
+    };
+    Some(AnnotationCommand::Edit {
+        target,
+        edit: AnnotationEdit::SelectCountType(types.get(index)?.id),
+    })
+}
+
+/// Build the command that commits the draft segments of the selected manual trace layer.
+pub fn get_commit_path_command(snapshot: &AnnotationSnapshot) -> Option<AnnotationCommand> {
+    let (target, traces) = get_selected_manual_traces(snapshot)?;
+    (!traces.current_path_segments.is_empty()).then_some(AnnotationCommand::Edit {
+        target,
+        edit: AnnotationEdit::CommitPath,
+    })
+}
+
+/// Build the command that deletes the last draft segment of the selected manual trace layer.
+pub fn get_delete_last_draft_command(snapshot: &AnnotationSnapshot) -> Option<AnnotationCommand> {
+    let (target, traces) = get_selected_manual_traces(snapshot)?;
+    let last = traces.current_path_segments.len().checked_sub(1)?;
+    Some(AnnotationCommand::Edit {
+        target,
+        edit: AnnotationEdit::DeleteDraft(last),
+    })
+}
+
+/// Build the command that shows or hides the selected layer.
+pub fn get_toggle_layer_visibility_command(
+    snapshot: &AnnotationSnapshot,
+) -> Option<AnnotationCommand> {
+    let selected = snapshot.selected.as_ref()?;
+    Some(AnnotationCommand::ToggleVisibility(
+        selected.target.get_key(),
+    ))
+}
+
+/// Build the command that copies the selected generated layer into a manual layer, which needs
+/// current pipeline output.
+pub fn get_convert_to_manual_command(
+    snapshot: &AnnotationSnapshot,
+    output_current: bool,
+) -> Option<AnnotationCommand> {
+    let target = snapshot.selected.as_ref()?.target.as_generated()?;
+    output_current.then_some(AnnotationCommand::ConvertToManual(target))
 }
 
 /// Queue an annotation command with the frame captured before any file or confirmation dialog.

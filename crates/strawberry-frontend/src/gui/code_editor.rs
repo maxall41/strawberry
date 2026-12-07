@@ -2,8 +2,8 @@ use std::{cell::Cell, mem, ops::Range, rc::Rc, time::Duration};
 
 use gpui::{
     Animation, AnimationExt, App, Bounds, ClipboardItem, Context, Div, EventEmitter, FocusHandle,
-    Focusable, Font, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point,
-    Rgba, ScrollHandle, ShapedLine, TextAlign, TextRun, Window, canvas, div, font, point,
+    Focusable, Font, KeyContext, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels,
+    Point, Rgba, ScrollHandle, ShapedLine, TextAlign, TextRun, Window, canvas, div, font, point,
     prelude::*, pulsating_between, px,
 };
 use num_traits::ToPrimitive;
@@ -734,9 +734,12 @@ impl Render for CodeEditor {
             .child(self.render_text())
             .when(focused, |area| area.child(self.render_caret()));
 
+        let mut key_context = KeyContext::default();
+        key_context.add(KEY_CONTEXT);
+        key_context.add("TextInput");
         div()
             .id("code-editor")
-            .key_context(KEY_CONTEXT)
+            .key_context(key_context)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_action(cx.listener(Self::select_all))

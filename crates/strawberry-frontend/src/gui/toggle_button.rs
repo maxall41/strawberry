@@ -34,9 +34,9 @@ impl<V: 'static> ToggleButton<V> {
         }
     }
 
-    /// Set the keyboard shortcut displayed by the toggle button.
-    pub fn with_keyboard_shortcut(mut self, shortcut: &str) -> Self {
-        self.keyboard_shortcut = Some(shortcut.to_string());
+    /// Set the keyboard shortcut shown in the toggle button's tooltip, if it has one.
+    pub fn with_keyboard_shortcut(mut self, shortcut: Option<SharedString>) -> Self {
+        self.keyboard_shortcut = shortcut.map(String::from);
         self
     }
 

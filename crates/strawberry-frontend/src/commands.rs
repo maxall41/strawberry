@@ -1,10 +1,11 @@
 use crate::gui::actions::actions;
 use std::rc::Rc;
 
-use gpui::{Action, App, AppContext, Entity, Focusable, Render};
+use gpui::{Action, App, AppContext, Entity, Focusable, Render, SharedString};
 use strawberry_types::{BackendToolType, CommandSender, ToolFrontend, ToolId};
 
 use crate::gui::sidebar::{PanelFactory, ToolPanel, ToolRegistration, ToolSidebar};
+use crate::shortcuts::{SHORTCUTS, ShortcutAction, format_key_sequence};
 use crate::tools::FrontendMessageHandler;
 use crate::tools::automatic_segmentation::AutomaticSegmentationView;
 use crate::tools::compositor::CompositorView;
@@ -20,17 +21,6 @@ use crate::tools::sobel::SobelView;
 use crate::tools::threshold::ThresholdView;
 use crate::tools::watershed::WatershedView;
 use crate::tools::z_stack::ZStackView;
-
-actions!([
-    Quit,
-    ZoomIn,
-    ZoomOut,
-    ZoomFit,
-    ToggleSidebar,
-    OpenFile,
-    SaveImage,
-    ToggleCommandPalette,
-]);
 
 actions!([
     AutomaticSegmentationSettings,
@@ -55,17 +45,18 @@ actions!([
 
 /// The right-aligned text on a palette row: e.g., "Tool" or keyboard shortcut
 pub enum CommandHint {
-    /// A key equivalent, e.g. "⌘S".
+    /// A key sequence in GPUI's syntax, e.g. "cmd-k p s".
     Shortcut(&'static str),
     /// A grouping label, e.g. "Tool".
     Category(&'static str),
 }
 
 impl CommandHint {
-    /// Set the text shown by the button.
-    pub const fn label(&self) -> &'static str {
+    /// Return the text shown at the end of the palette row, formatting a key sequence as glyphs.
+    pub fn label(&self) -> SharedString {
         match self {
-            Self::Shortcut(text) | Self::Category(text) => text,
+            Self::Shortcut(keys) => format_key_sequence(keys),
+            Self::Category(text) => SharedString::new_static(text),
         }
     }
 }
@@ -265,58 +256,19 @@ pub fn install(
         ),
     ];
 
-    let sidebar = sidebar.downgrade();
-    cx.on_action(move |_: &ManagerSettings, cx| {
-        let _ = sidebar.update(cx, ToolSidebar::reveal);
-    });
-
-    commands.extend([
-        PalleteCommand {
-            label: "Pipeline",
-            hint: CommandHint::Category("Workspace"),
-            action: Box::new(ManagerSettings),
-        },
-        PalleteCommand {
-            label: "Annotations",
-            hint: CommandHint::Category("Workspace"),
-            action: Box::new(AnnotationSettings),
-        },
-        PalleteCommand {
-            label: "Load Images…",
-            hint: CommandHint::Shortcut("⌘L"),
-            action: Box::new(OpenFile),
-        },
-        PalleteCommand {
-            label: "Save Image",
-            hint: CommandHint::Shortcut("⌘S"),
-            action: Box::new(SaveImage),
-        },
-        PalleteCommand {
-            label: "Zoom In",
-            hint: CommandHint::Shortcut("+"),
-            action: Box::new(ZoomIn),
-        },
-        PalleteCommand {
-            label: "Zoom Out",
-            hint: CommandHint::Shortcut("−"),
-            action: Box::new(ZoomOut),
-        },
-        PalleteCommand {
-            label: "Fit Image to View",
-            hint: CommandHint::Shortcut("F"),
-            action: Box::new(ZoomFit),
-        },
-        PalleteCommand {
-            label: "Toggle Properties Sidebar",
-            hint: CommandHint::Shortcut("⌘⌥B"),
-            action: Box::new(ToggleSidebar),
-        },
-        PalleteCommand {
-            label: "Quit",
-            hint: CommandHint::Shortcut("⌘Q"),
-            action: Box::new(Quit),
-        },
-    ]);
+    commands.extend(
+        SHORTCUTS
+            .iter()
+            .filter(|shortcut| shortcut.in_palette)
+            .filter_map(|shortcut| match shortcut.action {
+                ShortcutAction::Single(build) => Some(PalleteCommand {
+                    label: shortcut.label,
+                    hint: CommandHint::Shortcut(shortcut.keys),
+                    action: build(),
+                }),
+                ShortcutAction::Numbered(_) => None,
+            }),
+    );
 
     commands.into()
 }

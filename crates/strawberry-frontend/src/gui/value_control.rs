@@ -215,7 +215,8 @@ impl ValueControl {
         })
         .detach();
         cx.observe_keystrokes(|this, event, window, cx| {
-            if !this.focus_handle.is_focused(window) {
+            // Observers also see the last key of a completed shortcut, which is not typing.
+            if !this.focus_handle.is_focused(window) || event.action.is_some() {
                 return;
             }
             if !this.last_focus {
@@ -413,6 +414,7 @@ impl Render for ValueControl {
                             .focus(|style| {
                                 style.border_color(if self.input_error.is_some() { theme::DANGER } else { theme::ACCENT })
                             })
+                            .key_context("TextInput")
                             .track_focus(&self.focus_handle(cx))
                             .text_sm()
                             .child(if focused || self.input_error.is_some() {

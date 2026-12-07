@@ -80,7 +80,7 @@ impl Render for ToolPicker {
 
         picker_surface()
             .id("tool-picker")
-            .key_context("ToolPicker SearchPicker")
+            .key_context("ToolPicker SearchPicker TextInput")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &PickerPaste, _, cx| {
                 this.picker.paste(cx);
