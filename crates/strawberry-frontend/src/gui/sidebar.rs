@@ -21,7 +21,7 @@ use super::{
     tool_picker::{ToolChoice, ToolPicker, ToolPickerEvent},
     tooltip::TooltipView,
 };
-use crate::shortcuts::{ToggleSelectedToolEnabled, get_shortcut_keys};
+use crate::shortcuts::{PipelineShortcut, get_shortcut_keys};
 
 pub type PanelFactory = Rc<dyn Fn(ToolId, &mut Window, &mut App) -> ToolPanel>;
 const SLOT_HEIGHT: f32 = 8.0;
@@ -82,7 +82,8 @@ impl Render for ToolDragPreview {
     }
 }
 
-pub struct ToolSelected;
+/// Emitted when the pipeline sidebar should become visible on its tab.
+pub struct SidebarReveal;
 
 pub struct ToolSidebar {
     tools: Vec<ToolRegistration>,
@@ -98,7 +99,7 @@ pub struct ToolSidebar {
     busy_overlay: gpui::Entity<BusyOverlay>,
 }
 
-impl EventEmitter<ToolSelected> for ToolSidebar {}
+impl EventEmitter<SidebarReveal> for ToolSidebar {}
 
 impl ToolSidebar {
     /// Create `ToolSidebar` with its initial state and configuration.
@@ -163,8 +164,35 @@ impl ToolSidebar {
     /// Reveal the sidebar and dismiss its add-tool menu.
     pub fn reveal(&mut self, cx: &mut Context<Self>) {
         self.add_menu = None;
-        cx.emit(ToolSelected);
+        cx.emit(SidebarReveal);
         cx.notify();
+    }
+
+    /// Execute a pipeline shortcut against the sidebar and its selected tool.
+    pub fn handle_action(
+        &mut self,
+        action: &PipelineShortcut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PipelineShortcut::Save => Self::pipeline_file(true, window, cx),
+            PipelineShortcut::Open => Self::pipeline_file(false, window, cx),
+            PipelineShortcut::AddTool(kind) => self.add_tool(kind, cx),
+            PipelineShortcut::OpenAddMenu => self.open_add_menu(window, cx),
+            PipelineShortcut::RemoveSelected => self.remove_selected_tool(window, cx),
+            PipelineShortcut::SelectAdjacent(direction) => {
+                self.select_adjacent_tool(*direction, cx);
+            }
+            PipelineShortcut::SelectAt(index) => self.select_tool_at(*index, cx),
+            PipelineShortcut::ToggleEnabled => self.toggle_selected_tool_enabled(),
+            PipelineShortcut::ToggleInputChannel(channel) => {
+                self.toggle_selected_tool_channel(*channel);
+            }
+            PipelineShortcut::ToggleCompositeChannel(channel) => {
+                self.toggle_selected_composite_channel(*channel);
+            }
+        }
     }
 
     /// Request a new tool instance and reveal the sidebar.
@@ -191,7 +219,7 @@ impl ToolSidebar {
         cx.notify();
     }
     /// Remove the selected tool, if one is selected.
-    pub fn remove_selected_tool(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn remove_selected_tool(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(tool) = self.get_selected_tool() {
             self.remove_tool(tool.id, window, cx);
         }
@@ -204,20 +232,20 @@ impl ToolSidebar {
     }
 
     /// Return the summary of the selected tool, if one is selected.
-    pub fn get_selected_tool(&self) -> Option<&ToolSummary> {
+    fn get_selected_tool(&self) -> Option<&ToolSummary> {
         let id = self.state.selected_tool?;
         self.state.tools.iter().find(|tool| tool.id == id)
     }
 
     /// Flip the enabled state of the selected tool.
-    pub fn toggle_selected_tool_enabled(&self) {
+    fn toggle_selected_tool_enabled(&self) {
         if let Some(tool) = self.get_selected_tool() {
             self.set_tool_enabled(tool.id, !tool.is_enabled);
         }
     }
 
     /// Select the tool at `index` in pipeline order, scroll it into view, and reveal the sidebar.
-    pub fn select_tool_at(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn select_tool_at(&mut self, index: usize, cx: &mut Context<Self>) {
         let Some(tool) = self.state.tools.get(index) else {
             return;
         };
@@ -227,7 +255,7 @@ impl ToolSidebar {
     }
 
     /// Select the tool after or before the selected one, wrapping at either end.
-    pub fn select_adjacent_tool(&mut self, direction: ListDirection, cx: &mut Context<Self>) {
+    fn select_adjacent_tool(&mut self, direction: ListDirection, cx: &mut Context<Self>) {
         let current = self
             .state
             .selected_tool
@@ -240,7 +268,7 @@ impl ToolSidebar {
 
     /// Turn one input channel of the selected tool on or off, if that tool takes a channel
     /// selection and its input has the channel.
-    pub fn toggle_selected_tool_channel(&self, channel: usize) {
+    fn toggle_selected_tool_channel(&self, channel: usize) {
         let Some(tool) = self.get_selected_tool() else {
             return;
         };
@@ -255,7 +283,7 @@ impl ToolSidebar {
 
     /// Turn one channel of the selected tool on or off, if that tool is a Compositor or
     /// Decomposer.
-    pub fn toggle_selected_composite_channel(&self, channel: usize) {
+    fn toggle_selected_composite_channel(&self, channel: usize) {
         let Some(tool) = self.get_selected_tool() else {
             return;
         };
@@ -573,7 +601,7 @@ impl ToolSidebar {
                     enabled,
                     move |this: &mut Self, _, _, _| this.set_tool_enabled(id, !enabled),
                 )
-                .with_keyboard_shortcut(get_shortcut_keys(&ToggleSelectedToolEnabled))
+                .with_keyboard_shortcut(get_shortcut_keys(PipelineShortcut::ToggleEnabled))
                 .with_no_margin()
                 .render(cx),
             )
@@ -606,7 +634,8 @@ impl ToolSidebar {
     }
 
     /// Open the add-tool picker and focus its query, or refocus it if it is already open.
-    pub fn open_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_add_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.emit(SidebarReveal);
         if let Some(menu) = &self.add_menu {
             menu.read(cx).focus_handle(cx).focus(window, cx);
             return;

@@ -17,7 +17,7 @@ pub fn status_bar_height(rows: usize) -> f32 {
     rows.mul_add(STATUS_BAR_ROW_HEIGHT, 2.0 * STATUS_BAR_PADDING)
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Hash, PartialEq, Eq)]
 pub enum SidebarTab {
     #[default]
     Pipeline,

@@ -1,349 +1,523 @@
-use std::{ops::RangeInclusive, rc::Rc, slice};
+use std::{collections::HashMap, ops::RangeInclusive, rc::Rc, sync::OnceLock};
 
-use gpui::{
-    Action, AnyElement, App, DummyKeyboardMapper, FontWeight, KeyBinding,
-    KeyBindingContextPredicate, Keystroke, SharedString, div, prelude::*, px,
-};
+use gpui::{Action, App, DummyKeyboardMapper, KeyBinding, KeyBindingContextPredicate, Keystroke, SharedString};
+use strawberry_types::{AnnotationLayerKind, BackendToolType, Dimension, ManualAnnotationTool};
 
-use crate::commands::{AnnotationSettings, ManagerSettings};
-use crate::gui::{actions::actions, generic_picker::picker_surface, theme};
+use crate::gui::{actions::actions, tool_panel::ListDirection, workspace::SidebarTab};
 
-actions!([
-    Quit,
+actions!([Quit, ToggleCommandPalette]);
+
+/// A workspace-scoped shortcut dispatched through the active window.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Action)]
+#[action(no_json)]
+pub struct AppShortcut {
+    pub command: ShortcutCommand,
+}
+
+/// A command routed through the workspace root to its owning component.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShortcutCommand {
+    View(ViewCommand),
+    Hyperstack(HyperstackCommand),
+    Pipeline(PipelineShortcut),
+    Annotation(AnnotationShortcut),
+}
+
+/// Workspace-level file, viewport, and sidebar tab commands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViewCommand {
     OpenFile,
     SaveImage,
-    ToggleCommandPalette,
-    PreviousCount,
-    NextCount,
-    SavePipeline,
-    OpenPipeline,
-    SelectNextTool,
-    SelectPreviousTool,
-    OpenAddToolMenu,
-    RemoveSelectedTool,
-    ToggleSelectedToolEnabled,
-    SaveAnnotations,
-    LoadAnnotations,
-    SelectNextLayer,
-    SelectPreviousLayer,
-    ToggleLayerVisibility,
-    RenameLayer,
-    ConvertLayerToManual,
-    NewCountLayer,
-    NewTraceLayer,
-    DeleteLayer,
-    PlaceCountTool,
-    DeleteCountTool,
-    LassoCountTool,
-    DeleteReviewedCount,
-    AddCountType,
-    SmartTraceTool,
-    CommitPath,
-    DeleteLastDraftSegment,
     ZoomIn,
     ZoomOut,
     ZoomFit,
     ToggleSidebar,
-    NextChannel,
-    PreviousChannel,
-]);
-
-/// Select the tool at a zero-based position in the pipeline.
-#[derive(Clone, Debug, PartialEq, Eq, Action)]
-#[action(no_json)]
-pub struct SelectToolAt {
-    pub index: usize,
+    ShowTab(SidebarTab),
 }
 
-/// Turn one input channel of the selected tool on or off.
-#[derive(Clone, Debug, PartialEq, Eq, Action)]
-#[action(no_json)]
-pub struct ToggleToolInputChannel {
-    pub channel: usize,
+impl ViewCommand {
+    /// Wrap this command as a GPUI action.
+    #[must_use]
+    pub const fn into_action(self) -> AppShortcut {
+        AppShortcut {
+            command: ShortcutCommand::View(self),
+        }
+    }
 }
 
-/// Turn one channel of the selected Compositor or Decomposer on or off.
-#[derive(Clone, Debug, PartialEq, Eq, Action)]
-#[action(no_json)]
-pub struct ToggleCompositeChannel {
-    pub channel: usize,
+/// Hyperstack navigation commands handled by `HyperstackBar`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HyperstackCommand {
+    StepView {
+        dimension: Dimension,
+        direction: ListDirection,
+    },
 }
 
-/// Select the count type at a zero-based position in the selected count layer.
-#[derive(Clone, Debug, PartialEq, Eq, Action)]
-#[action(no_json)]
-pub struct SelectCountTypeAt {
-    pub index: usize,
+/// Pipeline stack commands handled by `ToolSidebar`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum PipelineShortcut {
+    Save,
+    Open,
+    AddTool(BackendToolType),
+    OpenAddMenu,
+    RemoveSelected,
+    SelectAdjacent(ListDirection),
+    SelectAt(usize),
+    ToggleEnabled,
+    ToggleInputChannel(usize),
+    ToggleCompositeChannel(usize),
 }
 
-/// Leader-sequence bindings, unlike the system keys, stay out of the hyperstack importer so
-/// its code editor keeps every keystroke.
+impl PipelineShortcut {
+    /// Wrap this command as a GPUI action.
+    #[must_use]
+    pub const fn into_action(self) -> AppShortcut {
+        AppShortcut {
+            command: ShortcutCommand::Pipeline(self),
+        }
+    }
+}
+
+/// Annotation layer, count, and trace commands handled by `AnnotationPanel`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnotationShortcut {
+    NavigateCounts { forward: bool },
+    Save,
+    Load,
+    SelectAdjacentLayer(ListDirection),
+    ToggleLayerVisibility,
+    RenameLayer,
+    ConvertToManual,
+    CreateLayer(AnnotationLayerKind),
+    DeleteLayer,
+    SetMode(ManualAnnotationTool),
+    DeleteReviewedCount,
+    AddCountType,
+    SelectCountTypeAt(usize),
+    CommitPath,
+    DeleteLastDraftSegment,
+}
+
+impl AnnotationShortcut {
+    /// Wrap this command as a GPUI action.
+    #[must_use]
+    pub const fn into_action(self) -> AppShortcut {
+        AppShortcut {
+            command: ShortcutCommand::Annotation(self),
+        }
+    }
+}
+
+/// Any action target that can be bound in the shortcut tree and looked up for display.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ShortcutTarget {
+    Quit,
+    ToggleCommandPalette,
+    Command(ShortcutCommand),
+}
+
+impl ShortcutTarget {
+    /// Convert this target into its boxed GPUI action.
+    #[must_use]
+    pub fn to_action(&self) -> Box<dyn Action> {
+        match self {
+            Self::Quit => Box::new(Quit),
+            Self::ToggleCommandPalette => Box::new(ToggleCommandPalette),
+            Self::Command(command) => Box::new(AppShortcut {
+                command: command.clone(),
+            }),
+        }
+    }
+}
+
+impl From<ShortcutCommand> for ShortcutTarget {
+    /// Wrap a workspace command as a lookup target.
+    fn from(command: ShortcutCommand) -> Self {
+        Self::Command(command)
+    }
+}
+
+impl From<ViewCommand> for ShortcutTarget {
+    /// Wrap a view command as a lookup target.
+    fn from(command: ViewCommand) -> Self {
+        Self::Command(ShortcutCommand::View(command))
+    }
+}
+
+impl From<PipelineShortcut> for ShortcutTarget {
+    /// Wrap a pipeline command as a lookup target.
+    fn from(command: PipelineShortcut) -> Self {
+        Self::Command(ShortcutCommand::Pipeline(command))
+    }
+}
+
+impl From<AnnotationShortcut> for ShortcutTarget {
+    /// Wrap an annotation command as a lookup target.
+    fn from(command: AnnotationShortcut) -> Self {
+        Self::Command(ShortcutCommand::Annotation(command))
+    }
+}
+
+/// One key the pending-sequence overlay offers next, with what it does or which group it opens.
+pub struct NextKey {
+    pub key: SharedString,
+    pub label: SharedString,
+}
+
+/// Overlay header and next-key choices for a pending keystroke prefix.
+pub struct PendingGroup {
+    pub label: SharedString,
+    pub next: Vec<NextKey>,
+}
+
+/// Metadata for a shortcut exposed in the command palette.
+pub struct PaletteShortcut {
+    pub label: &'static str,
+    pub keys: SharedString,
+    pub target: ShortcutTarget,
+}
+
+/// Precomputed lookup tables derived once from `SHORTCUT_TREE`.
+struct ShortcutIndex {
+    keys_by_target: HashMap<ShortcutTarget, SharedString>,
+    palette_entries: Vec<PaletteShortcut>,
+    pending_groups: HashMap<Vec<String>, PendingGroup>,
+}
+
+/// Leader-sequence bindings, unlike `Quit`, stay out of the hyperstack importer so its code
+/// editor keeps every keystroke.
 const SHORTCUT_CONTEXT: Option<&str> = Some("!HyperstackImporter");
 /// Bare arrow keys keep moving the cursor in text fields.
 const REVIEW_CONTEXT: Option<&str> = Some("!TextInput && !HyperstackImporter");
-/// The digits a numbered shortcut accepts after its keys.
+/// The digits a numbered shortcut accepts after its group's keys.
 const SHORTCUT_DIGITS: RangeInclusive<usize> = 1..=9;
 
-pub enum ShortcutAction {
-    Single(fn() -> Box<dyn Action>),
-    /// Builds the action for the zero-based index of the digit typed after the keys.
-    Numbered(fn(usize) -> Box<dyn Action>),
+/// A node in the hierarchical shortcut definition tree.
+enum ShortcutNode {
+    Leaf {
+        keys: &'static str,
+        label: &'static str,
+        target: ShortcutTarget,
+        in_palette: bool,
+        context: Option<&'static str>,
+    },
+    Numbered {
+        label: &'static str,
+        build: fn(usize) -> ShortcutCommand,
+        context: Option<&'static str>,
+    },
+    Group {
+        keys: &'static str,
+        label: &'static str,
+        children: &'static [Self],
+    },
 }
 
-pub struct Shortcut {
-    /// Space-separated keystrokes in GPUI's syntax, e.g. `"cmd-k p s"`.
-    pub keys: &'static str,
-    pub label: &'static str,
-    pub action: ShortcutAction,
-    pub in_palette: bool,
-    context: Option<&'static str>,
+impl ShortcutNode {
+    /// Override the GPUI key-binding context predicate on a leaf or numbered shortcut.
+    const fn set_context(self, context: Option<&'static str>) -> Self {
+        match self {
+            Self::Leaf {
+                keys,
+                label,
+                target,
+                in_palette,
+                ..
+            } => Self::Leaf {
+                keys,
+                label,
+                target,
+                in_palette,
+                context,
+            },
+            Self::Numbered { label, build, .. } => Self::Numbered {
+                label,
+                build,
+                context,
+            },
+            Self::Group { .. } => self,
+        }
+    }
+
+    /// Omit a leaf shortcut from the command palette.
+    const fn hide_from_palette(self) -> Self {
+        match self {
+            Self::Leaf {
+                keys,
+                label,
+                target,
+                context,
+                ..
+            } => Self::Leaf {
+                keys,
+                label,
+                target,
+                in_palette: false,
+                context,
+            },
+            other => other,
+        }
+    }
 }
 
-/// A keystroke prefix that leads to several shortcuts, named in the pending-sequence overlay.
-struct ShortcutGroup {
-    keys: &'static str,
-    label: &'static str,
-}
-
-/// Build a boxed unit action, so table entries can name an action type as a function pointer.
-fn build_action<A: Action + Default>() -> Box<dyn Action> {
-    Box::new(A::default())
-}
-
-/// Describe a shortcut that is bound in every context but the hyperstack importer.
-const fn shortcut(
-    keys: &'static str,
-    label: &'static str,
-    action: fn() -> Box<dyn Action>,
-) -> Shortcut {
-    Shortcut {
+/// Describe a shortcut bound outside the hyperstack importer and shown in the palette.
+const fn leaf(keys: &'static str, label: &'static str, target: ShortcutTarget) -> ShortcutNode {
+    ShortcutNode::Leaf {
         keys,
         label,
-        action: ShortcutAction::Single(action),
+        target,
         in_palette: true,
         context: SHORTCUT_CONTEXT,
     }
 }
 
-/// Describe a shortcut followed by a digit from 1 to 9; the palette cannot offer it.
-const fn numbered(
+/// Describe a view shortcut leaf.
+const fn view_leaf(keys: &'static str, label: &'static str, command: ViewCommand) -> ShortcutNode {
+    leaf(keys, label, ShortcutTarget::Command(ShortcutCommand::View(command)))
+}
+
+/// Describe a hyperstack navigation shortcut leaf.
+const fn hyperstack_leaf(
     keys: &'static str,
     label: &'static str,
-    action: fn(usize) -> Box<dyn Action>,
-) -> Shortcut {
-    Shortcut {
+    command: HyperstackCommand,
+) -> ShortcutNode {
+    leaf(
         keys,
         label,
-        action: ShortcutAction::Numbered(action),
-        in_palette: false,
+        ShortcutTarget::Command(ShortcutCommand::Hyperstack(command)),
+    )
+}
+
+/// Describe a pipeline shortcut leaf.
+const fn pipeline_leaf(
+    keys: &'static str,
+    label: &'static str,
+    command: PipelineShortcut,
+) -> ShortcutNode {
+    leaf(
+        keys,
+        label,
+        ShortcutTarget::Command(ShortcutCommand::Pipeline(command)),
+    )
+}
+
+/// Describe an annotation shortcut leaf.
+const fn annotation_leaf(
+    keys: &'static str,
+    label: &'static str,
+    command: AnnotationShortcut,
+) -> ShortcutNode {
+    leaf(
+        keys,
+        label,
+        ShortcutTarget::Command(ShortcutCommand::Annotation(command)),
+    )
+}
+
+/// Describe a shortcut followed by a digit from 1 to 9; the palette cannot offer it.
+const fn numbered(label: &'static str, build: fn(usize) -> ShortcutCommand) -> ShortcutNode {
+    ShortcutNode::Numbered {
+        label,
+        build,
         context: SHORTCUT_CONTEXT,
     }
 }
 
-/// Every application shortcut. No sequence may be a prefix of another, so a typed prefix waits
-/// for its next key instead of timing out.
-pub const SHORTCUTS: &[Shortcut] = &[
-    Shortcut {
-        context: None,
-        ..shortcut("cmd-q", "Quit", build_action::<Quit>)
-    },
-    Shortcut {
-        context: None,
-        in_palette: false,
-        ..shortcut(
-            "cmd-p",
-            "Command Palette",
-            build_action::<ToggleCommandPalette>,
-        )
-    },
-    shortcut("cmd-o", "Load Images", build_action::<OpenFile>),
-    shortcut("cmd-s", "Save Image", build_action::<SaveImage>),
-    Shortcut {
-        context: REVIEW_CONTEXT,
-        ..shortcut("left", "Previous Count", build_action::<PreviousCount>)
-    },
-    Shortcut {
-        context: REVIEW_CONTEXT,
-        ..shortcut("right", "Next Count", build_action::<NextCount>)
-    },
-    shortcut("cmd-k p s", "Save Pipeline", build_action::<SavePipeline>),
-    shortcut("cmd-k p o", "Open Pipeline", build_action::<OpenPipeline>),
-    shortcut(
-        "cmd-k p ]",
-        "Select Next Tool",
-        build_action::<SelectNextTool>,
-    ),
-    shortcut(
-        "cmd-k p [",
-        "Select Previous Tool",
-        build_action::<SelectPreviousTool>,
-    ),
-    shortcut("cmd-k p a", "Add Tool", build_action::<OpenAddToolMenu>),
-    shortcut(
-        "cmd-k p d",
-        "Remove Selected Tool",
-        build_action::<RemoveSelectedTool>,
-    ),
-    numbered("cmd-k p", "Select Tool", |index| {
-        Box::new(SelectToolAt { index })
-    }),
-    shortcut(
-        "cmd-k p e",
-        "Toggle Selected Tool",
-        build_action::<ToggleSelectedToolEnabled>,
-    ),
-    numbered("cmd-k p c", "Toggle Tool Input Channel", |channel| {
-        Box::new(ToggleToolInputChannel { channel })
-    }),
-    numbered("cmd-k p v", "Toggle Composite Channel", |channel| {
-        Box::new(ToggleCompositeChannel { channel })
-    }),
-    shortcut(
-        "cmd-k a s",
-        "Save Annotations",
-        build_action::<SaveAnnotations>,
-    ),
-    shortcut(
-        "cmd-k a o",
-        "Load Annotations",
-        build_action::<LoadAnnotations>,
-    ),
-    shortcut(
-        "cmd-k a ]",
-        "Select Next Layer",
-        build_action::<SelectNextLayer>,
-    ),
-    shortcut(
-        "cmd-k a [",
-        "Select Previous Layer",
-        build_action::<SelectPreviousLayer>,
-    ),
-    shortcut(
-        "cmd-k a v",
-        "Toggle Layer Visibility",
-        build_action::<ToggleLayerVisibility>,
-    ),
-    shortcut("cmd-k a r", "Rename Layer", build_action::<RenameLayer>),
-    shortcut(
-        "cmd-k a m",
-        "Convert Layer to Manual",
-        build_action::<ConvertLayerToManual>,
-    ),
-    shortcut(
-        "cmd-k a c",
-        "New Count Layer",
-        build_action::<NewCountLayer>,
-    ),
-    shortcut(
-        "cmd-k a t",
-        "New Trace Layer",
-        build_action::<NewTraceLayer>,
-    ),
-    shortcut("cmd-k a d", "Delete Layer", build_action::<DeleteLayer>),
-    shortcut("cmd-k c p", "Place Counts", build_action::<PlaceCountTool>),
-    shortcut(
-        "cmd-k c d",
-        "Delete Counts",
-        build_action::<DeleteCountTool>,
-    ),
-    shortcut(
-        "cmd-k c l",
-        "Lasso Delete Counts",
-        build_action::<LassoCountTool>,
-    ),
-    shortcut(
-        "cmd-k c x",
-        "Delete Reviewed Count",
-        build_action::<DeleteReviewedCount>,
-    ),
-    shortcut("cmd-k c a", "Add Count Type", build_action::<AddCountType>),
-    numbered("cmd-k c", "Select Count Type", |index| {
-        Box::new(SelectCountTypeAt { index })
-    }),
-    shortcut("cmd-k t s", "Smart Trace", build_action::<SmartTraceTool>),
-    shortcut("cmd-k t c", "Commit Path", build_action::<CommitPath>),
-    shortcut(
-        "cmd-k t z",
-        "Delete Last Segment",
-        build_action::<DeleteLastDraftSegment>,
-    ),
-    shortcut("cmd-k v f", "Fit Image to View", build_action::<ZoomFit>),
-    shortcut("cmd-k v =", "Zoom In", build_action::<ZoomIn>),
-    shortcut("cmd-k v -", "Zoom Out", build_action::<ZoomOut>),
-    shortcut("cmd-k v ]", "Next Channel", build_action::<NextChannel>),
-    shortcut(
-        "cmd-k v [",
-        "Previous Channel",
-        build_action::<PreviousChannel>,
-    ),
-    shortcut("cmd-k v b", "Toggle Sidebar", build_action::<ToggleSidebar>),
-    shortcut(
-        "cmd-k v p",
-        "Show Pipeline",
-        build_action::<ManagerSettings>,
-    ),
-    shortcut(
-        "cmd-k v a",
-        "Show Annotations",
-        build_action::<AnnotationSettings>,
-    ),
-];
-
-const SHORTCUT_GROUPS: &[ShortcutGroup] = &[
-    ShortcutGroup {
-        keys: "cmd-k",
-        label: "Shortcuts",
-    },
-    ShortcutGroup {
-        keys: "cmd-k p",
-        label: "Pipeline",
-    },
-    ShortcutGroup {
-        keys: "cmd-k p c",
-        label: "Tool Input Channels",
-    },
-    ShortcutGroup {
-        keys: "cmd-k p v",
-        label: "Composite Channels",
-    },
-    ShortcutGroup {
-        keys: "cmd-k a",
-        label: "Annotations",
-    },
-    ShortcutGroup {
-        keys: "cmd-k c",
-        label: "Counts",
-    },
-    ShortcutGroup {
-        keys: "cmd-k t",
-        label: "Traces",
-    },
-    ShortcutGroup {
-        keys: "cmd-k v",
-        label: "View",
-    },
-];
-
-/// One key the pending-sequence overlay offers next, with what it does or the group it opens.
-struct NextKey {
-    key: SharedString,
-    label: SharedString,
-}
-
-/// Expand a shortcut into its key sequences and actions, one per digit for a numbered shortcut.
-fn expand_shortcut(shortcut: &Shortcut) -> Vec<(String, Box<dyn Action>)> {
-    match shortcut.action {
-        ShortcutAction::Single(build) => vec![(shortcut.keys.to_owned(), build())],
-        ShortcutAction::Numbered(build) => SHORTCUT_DIGITS
-            .map(|digit| {
-                (
-                    format!("{} {digit}", shortcut.keys),
-                    build(digit.saturating_sub(1)),
-                )
-            })
-            .collect(),
+/// Describe a keystroke prefix that opens a group of shortcuts.
+const fn group(
+    keys: &'static str,
+    label: &'static str,
+    children: &'static [ShortcutNode],
+) -> ShortcutNode {
+    ShortcutNode::Group {
+        keys,
+        label,
+        children,
     }
 }
+
+const TOOL_CHANNEL_SHORTCUTS: &[ShortcutNode] = &[numbered(
+    "Toggle Tool Input Channel",
+    |channel| ShortcutCommand::Pipeline(PipelineShortcut::ToggleInputChannel(channel)),
+)];
+
+const COMPOSITE_CHANNEL_SHORTCUTS: &[ShortcutNode] = &[numbered(
+    "Toggle Composite Channel",
+    |channel| ShortcutCommand::Pipeline(PipelineShortcut::ToggleCompositeChannel(channel)),
+)];
+
+const PIPELINE_SHORTCUTS: &[ShortcutNode] = &[
+    pipeline_leaf("s", "Save Pipeline", PipelineShortcut::Save),
+    pipeline_leaf("o", "Open Pipeline", PipelineShortcut::Open),
+    pipeline_leaf(
+        "]",
+        "Select Next Tool",
+        PipelineShortcut::SelectAdjacent(ListDirection::Down),
+    ),
+    pipeline_leaf(
+        "[",
+        "Select Previous Tool",
+        PipelineShortcut::SelectAdjacent(ListDirection::Up),
+    ),
+    pipeline_leaf("a", "Add Tool", PipelineShortcut::OpenAddMenu),
+    pipeline_leaf("d", "Remove Selected Tool", PipelineShortcut::RemoveSelected),
+    numbered("Select Tool", |index| {
+        ShortcutCommand::Pipeline(PipelineShortcut::SelectAt(index))
+    }),
+    pipeline_leaf("e", "Toggle Selected Tool", PipelineShortcut::ToggleEnabled),
+    group("c", "Tool Input Channels", TOOL_CHANNEL_SHORTCUTS),
+    group("v", "Composite Channels", COMPOSITE_CHANNEL_SHORTCUTS),
+];
+
+const ANNOTATION_SHORTCUTS: &[ShortcutNode] = &[
+    annotation_leaf("s", "Save Annotations", AnnotationShortcut::Save),
+    annotation_leaf("o", "Load Annotations", AnnotationShortcut::Load),
+    annotation_leaf(
+        "]",
+        "Select Next Layer",
+        AnnotationShortcut::SelectAdjacentLayer(ListDirection::Down),
+    ),
+    annotation_leaf(
+        "[",
+        "Select Previous Layer",
+        AnnotationShortcut::SelectAdjacentLayer(ListDirection::Up),
+    ),
+    annotation_leaf(
+        "v",
+        "Toggle Layer Visibility",
+        AnnotationShortcut::ToggleLayerVisibility,
+    ),
+    annotation_leaf("r", "Rename Layer", AnnotationShortcut::RenameLayer),
+    annotation_leaf(
+        "m",
+        "Convert Layer to Manual",
+        AnnotationShortcut::ConvertToManual,
+    ),
+    annotation_leaf(
+        "c",
+        "New Count Layer",
+        AnnotationShortcut::CreateLayer(AnnotationLayerKind::Counts),
+    ),
+    annotation_leaf(
+        "t",
+        "New Trace Layer",
+        AnnotationShortcut::CreateLayer(AnnotationLayerKind::Traces),
+    ),
+    annotation_leaf("d", "Delete Layer", AnnotationShortcut::DeleteLayer),
+];
+
+const COUNT_SHORTCUTS: &[ShortcutNode] = &[
+    annotation_leaf(
+        "p",
+        "Place Counts",
+        AnnotationShortcut::SetMode(ManualAnnotationTool::PlaceCount),
+    ),
+    annotation_leaf(
+        "d",
+        "Delete Counts",
+        AnnotationShortcut::SetMode(ManualAnnotationTool::DeleteCount),
+    ),
+    annotation_leaf(
+        "l",
+        "Lasso Delete Counts",
+        AnnotationShortcut::SetMode(ManualAnnotationTool::LassoCounts),
+    ),
+    annotation_leaf(
+        "x",
+        "Delete Reviewed Count",
+        AnnotationShortcut::DeleteReviewedCount,
+    ),
+    annotation_leaf("a", "Add Count Type", AnnotationShortcut::AddCountType),
+    numbered("Select Count Type", |index| {
+        ShortcutCommand::Annotation(AnnotationShortcut::SelectCountTypeAt(index))
+    }),
+];
+
+const TRACE_SHORTCUTS: &[ShortcutNode] = &[
+    annotation_leaf(
+        "s",
+        "Smart Trace",
+        AnnotationShortcut::SetMode(ManualAnnotationTool::SmartTrace),
+    ),
+    annotation_leaf("c", "Commit Path", AnnotationShortcut::CommitPath),
+    annotation_leaf(
+        "z",
+        "Delete Last Segment",
+        AnnotationShortcut::DeleteLastDraftSegment,
+    ),
+];
+
+const VIEW_SHORTCUTS: &[ShortcutNode] = &[
+    view_leaf("f", "Fit Image to View", ViewCommand::ZoomFit),
+    view_leaf("=", "Zoom In", ViewCommand::ZoomIn),
+    view_leaf("-", "Zoom Out", ViewCommand::ZoomOut),
+    hyperstack_leaf(
+        "]",
+        "Next Channel",
+        HyperstackCommand::StepView {
+            dimension: Dimension::C,
+            direction: ListDirection::Down,
+        },
+    ),
+    hyperstack_leaf(
+        "[",
+        "Previous Channel",
+        HyperstackCommand::StepView {
+            dimension: Dimension::C,
+            direction: ListDirection::Up,
+        },
+    ),
+    view_leaf("b", "Toggle Sidebar", ViewCommand::ToggleSidebar),
+    view_leaf(
+        "p",
+        "Show Pipeline",
+        ViewCommand::ShowTab(SidebarTab::Pipeline),
+    ),
+    view_leaf(
+        "a",
+        "Show Annotations",
+        ViewCommand::ShowTab(SidebarTab::Annotations),
+    ),
+];
+
+const LEADER_SHORTCUTS: &[ShortcutNode] = &[
+    group("p", "Pipeline", PIPELINE_SHORTCUTS),
+    group("a", "Annotations", ANNOTATION_SHORTCUTS),
+    group("c", "Counts", COUNT_SHORTCUTS),
+    group("t", "Traces", TRACE_SHORTCUTS),
+    group("v", "View", VIEW_SHORTCUTS),
+];
+
+/// Every application shortcut, organized by prefix group. No expanded sequence may be a prefix
+/// of another, so a typed prefix waits for its next key instead of timing out.
+const SHORTCUT_TREE: &[ShortcutNode] = &[
+    leaf("cmd-q", "Quit", ShortcutTarget::Quit).set_context(None),
+    leaf(
+        "cmd-p",
+        "Command Palette",
+        ShortcutTarget::ToggleCommandPalette,
+    )
+    .hide_from_palette(),
+    view_leaf("cmd-o", "Load Images", ViewCommand::OpenFile),
+    view_leaf("cmd-s", "Save Image", ViewCommand::SaveImage),
+    annotation_leaf(
+        "left",
+        "Previous Count",
+        AnnotationShortcut::NavigateCounts { forward: false },
+    )
+    .set_context(REVIEW_CONTEXT),
+    annotation_leaf(
+        "right",
+        "Next Count",
+        AnnotationShortcut::NavigateCounts { forward: true },
+    )
+    .set_context(REVIEW_CONTEXT),
+    group("cmd-k", "Shortcuts", LEADER_SHORTCUTS),
+];
+
+static SHORTCUT_INDEX: OnceLock<ShortcutIndex> = OnceLock::new();
 
 /// Split a key sequence into keystrokes normalized the way GPUI reports typed keys.
 fn split_key_sequence(keys: &str) -> Vec<String> {
@@ -358,7 +532,7 @@ fn format_keystroke(keystroke: &str) -> String {
 }
 
 /// Format a key sequence in GPUI's syntax for display, e.g. `"cmd-k p s"` as `"⌘K P S"`.
-pub fn format_key_sequence(keys: &str) -> SharedString {
+fn format_key_sequence(keys: &str) -> SharedString {
     keys.split_whitespace()
         .map(format_keystroke)
         .collect::<Vec<_>>()
@@ -366,47 +540,181 @@ pub fn format_key_sequence(keys: &str) -> SharedString {
         .into()
 }
 
-/// Return the displayed key sequence bound to a single action, for tooltips.
-pub fn get_shortcut_keys(action: &dyn Action) -> Option<SharedString> {
-    SHORTCUTS.iter().find_map(|shortcut| match shortcut.action {
-        ShortcutAction::Single(build) if build().partial_eq(action) => {
-            Some(format_key_sequence(shortcut.keys))
+/// Join a key prefix and suffix with a space when the prefix is non-empty.
+fn join_key_sequence(prefix: &str, keys: &str) -> String {
+    if prefix.is_empty() {
+        keys.to_owned()
+    } else {
+        format!("{prefix} {keys}")
+    }
+}
+
+/// Format the digit range accepted by numbered shortcuts, e.g. `"1–9"`.
+fn format_digit_range() -> SharedString {
+    format!("{}–{}", SHORTCUT_DIGITS.start(), SHORTCUT_DIGITS.end()).into()
+}
+
+/// Populate the precomputed shortcut lookup tables from a slice of tree nodes.
+fn collect_index_nodes(
+    nodes: &[ShortcutNode],
+    prefix_keys: &[String],
+    prefix_display: &[String],
+    index: &mut ShortcutIndex,
+) {
+    for node in nodes {
+        match node {
+            ShortcutNode::Leaf {
+                keys,
+                label,
+                target,
+                in_palette,
+                ..
+            } => {
+                let leaf_display: Vec<String> =
+                    keys.split_whitespace().map(format_keystroke).collect();
+                let full_display: SharedString = [prefix_display, &leaf_display]
+                    .concat()
+                    .join(" ")
+                    .into();
+                index
+                    .keys_by_target
+                    .insert(target.clone(), full_display.clone());
+                if *in_palette {
+                    index.palette_entries.push(PaletteShortcut {
+                        label,
+                        keys: full_display,
+                        target: target.clone(),
+                    });
+                }
+            }
+            ShortcutNode::Numbered { .. } => {}
+            ShortcutNode::Group {
+                keys,
+                label,
+                children,
+            } => {
+                let group_keys = split_key_sequence(keys);
+                let group_display: Vec<String> =
+                    keys.split_whitespace().map(format_keystroke).collect();
+                let next_prefix = [prefix_keys, &group_keys].concat();
+                let next_display = [prefix_display, &group_display].concat();
+                let next = build_next_keys(children);
+                index.pending_groups.insert(
+                    next_prefix.clone(),
+                    PendingGroup {
+                        label: SharedString::new_static(label),
+                        next,
+                    },
+                );
+                collect_index_nodes(children, &next_prefix, &next_display, index);
+            }
         }
-        _ => None,
+    }
+}
+
+/// Build the pending-overlay entries offered directly beneath a group.
+fn build_next_keys(children: &[ShortcutNode]) -> Vec<NextKey> {
+    children
+        .iter()
+        .map(|child| match child {
+            ShortcutNode::Leaf { keys, label, .. } => NextKey {
+                key: format_key_sequence(keys),
+                label: SharedString::new_static(label),
+            },
+            ShortcutNode::Numbered { label, .. } => NextKey {
+                key: format_digit_range(),
+                label: SharedString::new_static(label),
+            },
+            ShortcutNode::Group { keys, label, .. } => NextKey {
+                key: format_key_sequence(keys),
+                label: format!("{label}…").into(),
+            },
+        })
+        .collect()
+}
+
+/// Return the lazily initialized shortcut index.
+fn get_shortcut_index() -> &'static ShortcutIndex {
+    SHORTCUT_INDEX.get_or_init(|| {
+        let mut index = ShortcutIndex {
+            keys_by_target: HashMap::new(),
+            palette_entries: Vec::new(),
+            pending_groups: HashMap::new(),
+        };
+        collect_index_nodes(SHORTCUT_TREE, &[], &[], &mut index);
+        index
     })
 }
 
-/// Bind every shortcut in the table, checking in debug builds that it stays prefix-free.
-pub fn bind_shortcuts(cx: &mut App) {
-    let mut sequences = Vec::new();
-    let mut bindings = Vec::new();
-    for shortcut in SHORTCUTS {
-        let predicate = match shortcut
-            .context
-            .map(KeyBindingContextPredicate::parse)
-            .transpose()
-        {
-            Ok(predicate) => predicate.map(Rc::new),
-            Err(error) => {
-                eprintln!("Invalid context for shortcut {:?}: {error}", shortcut.keys);
-                continue;
+/// Parse one shortcut's binding and record its normalized sequence for prefix validation.
+fn push_binding(
+    keys: &str,
+    action: Box<dyn Action>,
+    context: Option<&str>,
+    bindings: &mut Vec<KeyBinding>,
+    sequences: &mut Vec<Vec<String>>,
+) {
+    let predicate = match context.map(KeyBindingContextPredicate::parse).transpose() {
+        Ok(predicate) => predicate.map(Rc::new),
+        Err(error) => {
+            eprintln!("Invalid context for shortcut {keys:?}: {error}");
+            return;
+        }
+    };
+    match KeyBinding::load(keys, action, predicate, false, None, &DummyKeyboardMapper) {
+        Ok(binding) => bindings.push(binding),
+        Err(error) => eprintln!("Invalid shortcut {keys:?}: {error}"),
+    }
+    sequences.push(split_key_sequence(keys));
+}
+
+/// Recursively expand the shortcut tree into GPUI key bindings.
+fn collect_bindings(
+    nodes: &[ShortcutNode],
+    prefix: &str,
+    bindings: &mut Vec<KeyBinding>,
+    sequences: &mut Vec<Vec<String>>,
+) {
+    for node in nodes {
+        match node {
+            ShortcutNode::Leaf {
+                keys,
+                target,
+                context,
+                ..
+            } => {
+                let full_keys = join_key_sequence(prefix, keys);
+                push_binding(
+                    &full_keys,
+                    target.to_action(),
+                    *context,
+                    bindings,
+                    sequences,
+                );
             }
-        };
-        for (keys, action) in expand_shortcut(shortcut) {
-            match KeyBinding::load(
-                &keys,
-                action,
-                predicate.clone(),
-                false,
-                None,
-                &DummyKeyboardMapper,
-            ) {
-                Ok(binding) => bindings.push(binding),
-                Err(error) => eprintln!("Invalid shortcut {keys:?}: {error}"),
+            ShortcutNode::Numbered { build, context, .. } => {
+                for digit in SHORTCUT_DIGITS {
+                    let full_keys = join_key_sequence(prefix, &digit.to_string());
+                    let action = Box::new(AppShortcut {
+                        command: build(digit.saturating_sub(1)),
+                    });
+                    push_binding(&full_keys, action, *context, bindings, sequences);
+                }
             }
-            sequences.push(split_key_sequence(&keys));
+            ShortcutNode::Group { keys, children, .. } => {
+                let next_prefix = join_key_sequence(prefix, keys);
+                collect_bindings(children, &next_prefix, bindings, sequences);
+            }
         }
     }
+}
+
+/// Bind every shortcut in the tree, checking in debug builds that sequences stay prefix-free.
+pub fn bind_shortcuts(cx: &mut App) {
+    let _ = get_shortcut_index();
+    let mut bindings = Vec::new();
+    let mut sequences = Vec::new();
+    collect_bindings(SHORTCUT_TREE, "", &mut bindings, &mut sequences);
     debug_assert!(
         sequences.iter().enumerate().all(|(i, sequence)| {
             sequences
@@ -419,120 +727,24 @@ pub fn bind_shortcuts(cx: &mut App) {
     cx.bind_keys(bindings);
 }
 
-/// Return the label of the group a typed prefix opens.
-fn get_group_label(typed: &[String]) -> Option<&'static str> {
-    SHORTCUT_GROUPS
-        .iter()
-        .find(|group| split_key_sequence(group.keys) == typed)
-        .map(|group| group.label)
+/// Return the formatted key sequence bound to a shortcut target, for labels and tooltips.
+#[must_use]
+pub fn get_shortcut_keys(target: impl Into<ShortcutTarget>) -> Option<SharedString> {
+    get_shortcut_index()
+        .keys_by_target
+        .get(&target.into())
+        .cloned()
 }
 
-/// List the distinct keys that can follow the typed keystrokes, in table order.
-fn get_next_keys(typed: &[String]) -> Vec<NextKey> {
-    let mut next: Vec<NextKey> = Vec::new();
-    for shortcut in SHORTCUTS {
-        let keys = split_key_sequence(shortcut.keys);
-        let Some(rest) = keys.strip_prefix(typed) else {
-            continue;
-        };
-        let entry = match (rest, &shortcut.action) {
-            ([], ShortcutAction::Numbered(_)) => NextKey {
-                key: format!("{}–{}", SHORTCUT_DIGITS.start(), SHORTCUT_DIGITS.end()).into(),
-                label: shortcut.label.into(),
-            },
-            ([key], ShortcutAction::Single(_)) => NextKey {
-                key: format_keystroke(key).into(),
-                label: shortcut.label.into(),
-            },
-            ([key, ..], _) => {
-                let group = [typed, slice::from_ref(key)].concat();
-                NextKey {
-                    key: format_keystroke(key).into(),
-                    label: format!("{}…", get_group_label(&group).unwrap_or_default()).into(),
-                }
-            }
-            _ => continue,
-        };
-        if !next.iter().any(|existing| existing.key == entry.key) {
-            next.push(entry);
-        }
-    }
-    next
+/// Return every shortcut entry exposed in the command palette, in definition order.
+#[must_use]
+pub fn get_palette_shortcuts() -> &'static [PaletteShortcut] {
+    &get_shortcut_index().palette_entries
 }
 
-/// Build one overlay row: the key to press and what it does or which group it opens.
-fn render_next_key(next: NextKey) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .h(px(24.))
-        .child(
-            div()
-                .flex_none()
-                .min_w(px(36.))
-                .px_1()
-                .rounded_sm()
-                .bg(theme::SURFACE_DEEP)
-                .text_center()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .child(next.key),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .text_xs()
-                .child(next.label),
-        )
-}
-
-/// Build the overlay listing the keys that can continue a pending sequence, or `None` when no
-/// sequence is pending.
-pub fn render_pending_shortcuts(pending: &[Keystroke]) -> Option<AnyElement> {
+/// Return the overlay group for a pending keystroke prefix, if one matches.
+#[must_use]
+pub fn get_pending_group(pending: &[Keystroke]) -> Option<&'static PendingGroup> {
     let typed: Vec<String> = pending.iter().map(Keystroke::unparse).collect();
-    let next = get_next_keys(&typed);
-    if next.is_empty() {
-        return None;
-    }
-    let sequence = pending
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(" ");
-    let header = div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap_2()
-        .pb_1()
-        .mb_1()
-        .border_b_1()
-        .border_color(theme::BORDER_MUTED)
-        .text_xs()
-        .child(
-            div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .children(get_group_label(&typed)),
-        )
-        .child(div().text_color(theme::TEXT_MUTED).child(sequence));
-    Some(
-        div()
-            .absolute()
-            .bottom(px(16.))
-            .left_0()
-            .right_0()
-            .flex()
-            .justify_center()
-            .child(
-                picker_surface()
-                    .w(px(280.))
-                    .p_2()
-                    .child(header)
-                    .children(next.into_iter().map(render_next_key)),
-            )
-            .into_any_element(),
-    )
+    get_shortcut_index().pending_groups.get(&typed)
 }

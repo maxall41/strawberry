@@ -215,8 +215,12 @@ impl ValueControl {
         })
         .detach();
         cx.observe_keystrokes(|this, event, window, cx| {
-            // Observers also see the last key of a completed shortcut, which is not typing.
-            if !this.focus_handle.is_focused(window) || event.action.is_some() {
+            // Observers also see pending chord keys and the final key of a completed shortcut,
+            // neither of which is text entry.
+            if !this.focus_handle.is_focused(window)
+                || event.action.is_some()
+                || window.pending_input_keystrokes().is_some()
+            {
                 return;
             }
             if !this.last_focus {

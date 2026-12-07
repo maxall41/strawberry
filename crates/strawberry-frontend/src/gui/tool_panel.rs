@@ -54,7 +54,7 @@ impl<K: Copy + Eq + Hash> ListFocus<K> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ListDirection {
     Up,
     Down,

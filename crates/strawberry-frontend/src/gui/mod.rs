@@ -13,6 +13,7 @@ pub mod icon;
 pub mod palette;
 pub mod polyline;
 pub mod prompts;
+pub mod shortcut_overlay;
 pub mod slider;
 pub mod text_buffer;
 pub mod theme;
