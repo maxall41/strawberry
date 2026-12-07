@@ -185,11 +185,8 @@ impl ToolSidebar {
             }
             PipelineShortcut::SelectAt(index) => self.select_tool_at(*index, cx),
             PipelineShortcut::ToggleEnabled => self.toggle_selected_tool_enabled(),
-            PipelineShortcut::ToggleInputChannel(channel) => {
+            PipelineShortcut::ToggleChannel(channel) => {
                 self.toggle_selected_tool_channel(*channel);
-            }
-            PipelineShortcut::ToggleCompositeChannel(channel) => {
-                self.toggle_selected_composite_channel(*channel);
             }
         }
     }
@@ -265,43 +262,43 @@ impl ToolSidebar {
         }
     }
 
-    /// Turn one input channel of the selected tool on or off, if that tool takes a channel
-    /// selection and its input has the channel.
+    /// Turn one channel of the selected tool on or off: visibility for Compositor/Decomposer,
+    /// or input channel selection for tools that take selected channels.
     fn toggle_selected_tool_channel(&self, channel: usize) {
         let Some(tool) = self.get_selected_tool() else {
             return;
         };
-        let channel_count = tool
-            .channels
-            .as_ref()
-            .and_then(ToolChannels::get_input_channel_count);
-        if channel_count.is_some_and(|count| channel < count) {
-            self.toggle_tool_channel(tool.id, channel);
+        match tool.kind {
+            BackendToolType::Compositor => {
+                if let Ok(channel) = u16::try_from(channel) {
+                    let _ = self.sender.send(PipelineCommand::ToolMessage {
+                        id: tool.id,
+                        message: PipelineObjectMessage::CompositorMessage(
+                            CompositorMessage::ToggleVisibility(channel),
+                        ),
+                    });
+                }
+            }
+            BackendToolType::Decomposer => {
+                if let Ok(channel) = u16::try_from(channel) {
+                    let _ = self.sender.send(PipelineCommand::ToolMessage {
+                        id: tool.id,
+                        message: PipelineObjectMessage::DecomposerMessage(
+                            DecomposerMessage::ToggleVisibility(channel),
+                        ),
+                    });
+                }
+            }
+            _ => {
+                let channel_count = tool
+                    .channels
+                    .as_ref()
+                    .and_then(ToolChannels::get_input_channel_count);
+                if channel_count.is_some_and(|count| channel < count) {
+                    self.toggle_tool_channel(tool.id, channel);
+                }
+            }
         }
-    }
-
-    /// Turn one channel of the selected tool on or off, if that tool is a Compositor or
-    /// Decomposer.
-    fn toggle_selected_composite_channel(&self, channel: usize) {
-        let Some(tool) = self.get_selected_tool() else {
-            return;
-        };
-        let Ok(channel) = u16::try_from(channel) else {
-            return;
-        };
-        let message = match tool.kind {
-            BackendToolType::Compositor => PipelineObjectMessage::CompositorMessage(
-                CompositorMessage::ToggleVisibility(channel),
-            ),
-            BackendToolType::Decomposer => PipelineObjectMessage::DecomposerMessage(
-                DecomposerMessage::ToggleVisibility(channel),
-            ),
-            _ => return,
-        };
-        let _ = self.sender.send(PipelineCommand::ToolMessage {
-            id: tool.id,
-            message,
-        });
     }
 
     /// Queue a change to whether a tool processes one of its input channels.

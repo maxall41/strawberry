@@ -73,8 +73,7 @@ pub enum PipelineShortcut {
     SelectAdjacent(ListDirection),
     SelectAt(usize),
     ToggleEnabled,
-    ToggleInputChannel(usize),
-    ToggleCompositeChannel(usize),
+    ToggleChannel(usize),
 }
 
 /// Annotation layer, count, and trace shortcuts handled by `AnnotationPanel`.
@@ -342,15 +341,9 @@ const fn group(
     }
 }
 
-const TOOL_CHANNEL_SHORTCUTS: &[ShortcutNode] =
-    &[numbered("Toggle Tool Input Channel", |channel| {
-        ShortcutCommand::Pipeline(PipelineShortcut::ToggleInputChannel(channel))
-    })];
-
-const COMPOSITE_CHANNEL_SHORTCUTS: &[ShortcutNode] =
-    &[numbered("Toggle Composite Channel", |channel| {
-        ShortcutCommand::Pipeline(PipelineShortcut::ToggleCompositeChannel(channel))
-    })];
+const TOOL_CHANNEL_SHORTCUTS: &[ShortcutNode] = &[numbered("Toggle Channel", |channel| {
+    ShortcutCommand::Pipeline(PipelineShortcut::ToggleChannel(channel))
+})];
 
 const PIPELINE_SHORTCUTS: &[ShortcutNode] = &[
     pipeline_leaf("s", "Save Pipeline", PipelineShortcut::Save),
@@ -375,8 +368,7 @@ const PIPELINE_SHORTCUTS: &[ShortcutNode] = &[
         ShortcutCommand::Pipeline(PipelineShortcut::SelectAt(index))
     }),
     pipeline_leaf("e", "Toggle Selected Tool", PipelineShortcut::ToggleEnabled),
-    group("c", "Tool Input Channels", TOOL_CHANNEL_SHORTCUTS),
-    group("v", "Composite Channels", COMPOSITE_CHANNEL_SHORTCUTS),
+    group("c", "Toggle Channels", TOOL_CHANNEL_SHORTCUTS),
 ];
 
 const ANNOTATION_SHORTCUTS: &[ShortcutNode] = &[
@@ -623,9 +615,9 @@ fn collect_index_nodes(
     }
 }
 
-/// Build the pending-overlay entries offered directly beneath a group.
+/// Build the pending-overlay entries offered directly beneath a group, sorted by label.
 fn build_next_keys(children: &[ShortcutNode]) -> Vec<NextKey> {
-    children
+    let mut next: Vec<NextKey> = children
         .iter()
         .map(|child| match child {
             ShortcutNode::Leaf(leaf) => NextKey {
@@ -641,7 +633,14 @@ fn build_next_keys(children: &[ShortcutNode]) -> Vec<NextKey> {
                 label: format!("{label}…").into(),
             },
         })
-        .collect()
+        .collect();
+    next.sort_by(|a, b| {
+        a.label
+            .to_lowercase()
+            .cmp(&b.label.to_lowercase())
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    next
 }
 
 /// Return the lazily initialized shortcut index.
