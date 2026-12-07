@@ -9,6 +9,7 @@ use gpui::{
 use num_traits::ToPrimitive;
 
 use super::{text_buffer::TextBuffer, theme};
+use crate::shortcuts::TEXT_INPUT_CONTEXT;
 
 mod rhai_syntax;
 
@@ -736,7 +737,7 @@ impl Render for CodeEditor {
 
         let mut key_context = KeyContext::default();
         key_context.add(KEY_CONTEXT);
-        key_context.add("TextInput");
+        key_context.add(TEXT_INPUT_CONTEXT);
         div()
             .id("code-editor")
             .key_context(key_context)

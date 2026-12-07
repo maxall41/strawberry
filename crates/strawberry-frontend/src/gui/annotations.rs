@@ -24,7 +24,7 @@ use super::{
     tool_panel::{self, ListDirection},
     tooltip::TooltipView,
 };
-use crate::shortcuts::{AnnotationShortcut, get_shortcut_keys};
+use crate::shortcuts::{AnnotationShortcut, TEXT_INPUT_CONTEXT, format_tooltip_with_shortcut};
 
 const COUNT_ROW_HEIGHT: f32 = 36.0;
 const MAX_VISIBLE_COUNT_ROWS: usize = 6;
@@ -35,7 +35,7 @@ pub enum AnnotationPanelEvent {
     Reveal,
 }
 
-/// Displayed frame target, annotation snapshot, and currency flag kept in lockstep.
+/// Displayed frame target, annotation snapshot, output currency, and labeling state kept in lockstep.
 struct DisplayedAnnotations {
     target: CanvasTarget,
     snapshot: Arc<AnnotationSnapshot>,
@@ -340,16 +340,14 @@ impl AnnotationPanel {
             AnnotationShortcut::Save => self.open_save_dialog(window, cx),
             AnnotationShortcut::Load => self.open_load_dialog(window, cx),
             AnnotationShortcut::SelectAdjacentLayer(direction) => {
-                cx.emit(AnnotationPanelEvent::Reveal);
-                self.select_adjacent_layer(direction, window, cx);
+                if self.select_adjacent_layer(direction, window, cx) {
+                    cx.emit(AnnotationPanelEvent::Reveal);
+                }
             }
             AnnotationShortcut::ToggleLayerVisibility => {
                 self.send_from_snapshot(get_toggle_layer_visibility_command);
             }
-            AnnotationShortcut::RenameLayer => {
-                cx.emit(AnnotationPanelEvent::Reveal);
-                self.begin_rename_selected(window, cx);
-            }
+            AnnotationShortcut::RenameLayer => self.begin_rename_selected(window, cx),
             AnnotationShortcut::ConvertToManual => {
                 let output_current = self.is_output_current();
                 self.send_from_snapshot(|snapshot| {
@@ -357,7 +355,10 @@ impl AnnotationPanel {
                 });
             }
             AnnotationShortcut::CreateLayer(kind) => {
-                self.send(AnnotationCommand::CreateLayer(kind));
+                if self.frame.is_some() {
+                    self.send(AnnotationCommand::CreateLayer(kind));
+                    cx.emit(AnnotationPanelEvent::Reveal);
+                }
             }
             AnnotationShortcut::DeleteLayer => self.confirm_delete_selected_layer(window, cx),
             AnnotationShortcut::SetMode(mode) => {
@@ -389,15 +390,15 @@ impl AnnotationPanel {
     }
 
     /// Select and focus the layer above or below the focused or selected one, wrapping at
-    /// either end.
+    /// either end, returning whether a layer was selected.
     fn select_adjacent_layer(
         &mut self,
         direction: ListDirection,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(snapshot) = self.get_snapshot() else {
-            return;
+            return false;
         };
         let keys: Vec<_> = snapshot
             .layers
@@ -411,25 +412,27 @@ impl AnnotationPanel {
             })
         });
         let Some(target) = tool_panel::next_list_index(current, keys.len(), direction) else {
-            return;
+            return false;
         };
         let Some(&key) = keys.get(target) else {
-            return;
+            return false;
         };
         self.rename = None;
         self.send(AnnotationCommand::SelectLayer(key));
         self.layer_focus.focus(key, window, cx);
         self.layers_scroll.scroll_to_item(target);
         cx.notify();
+        true
     }
 
-    /// Start renaming the selected layer, if it is a manual layer.
+    /// Reveal the panel and start renaming the selected layer, if it is a manual layer.
     fn begin_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(layer) = self.get_selected_layer() else {
             return;
         };
         if let Some(target) = layer.target.as_manual() {
             let name = layer.name.clone();
+            cx.emit(AnnotationPanelEvent::Reveal);
             self.begin_rename(target, &name, window, cx);
         }
     }
@@ -586,12 +589,10 @@ impl AnnotationPanel {
 
     /// Resolve drafts before opening the whole-layer save dialog.
     pub fn open_save_dialog(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some(canvas) = self
-            .frame
-            .as_ref()
-            .filter(|_| !self.file_dialog_open)
-            .map(|frame| frame.target)
-        else {
+        if !self.can_save() {
+            return;
+        }
+        let Some(canvas) = self.frame.as_ref().map(|frame| frame.target) else {
             return;
         };
         let Some(layer) = self.get_selected_layer().cloned() else {
@@ -820,7 +821,7 @@ impl AnnotationPanel {
         row.child(
             div()
                 .id("annotation-layer-name")
-                .key_context("TextInput")
+                .key_context(TEXT_INPUT_CONTEXT)
                 .track_focus(&self.rename_focus)
                 .flex()
                 .items_center()
@@ -1189,15 +1190,18 @@ impl AnnotationPanel {
             )
             .children(
                 [
-                    (false, "prev-count", "Prev", "Previous count (←)"),
-                    (true, "next-count", "Next", "Next count (→)"),
+                    (false, "prev-count", "Prev", "Previous count"),
+                    (true, "next-count", "Next", "Next count"),
                 ]
                 .map(|(forward, id, text, tooltip)| {
                     Button::new(id)
                         .variant(ButtonVariant::Ghost)
                         .compact()
                         .label(text)
-                        .tooltip_text(tooltip)
+                        .tooltip_text(format_tooltip_with_shortcut(
+                            tooltip,
+                            AnnotationShortcut::NavigateCounts { forward },
+                        ))
                         .disabled(marker_count == 0)
                         .on_click(cx.listener(move |panel, _, _, _| {
                             panel.send_from_snapshot(|snapshot| {
@@ -1403,12 +1407,10 @@ impl AnnotationPanel {
                 .w_full()
                 .label("Commit path")
                 .disabled(traces.current_path_segments.is_empty())
-                .tooltip_text(
-                    get_shortcut_keys(AnnotationShortcut::CommitPath).map_or_else(
-                        || "Commit segments to a path".to_owned(),
-                        |keys| format!("Commit segments to a path ({keys})"),
-                    ),
-                )
+                .tooltip_text(format_tooltip_with_shortcut(
+                    "Commit segments to a path",
+                    AnnotationShortcut::CommitPath,
+                ))
                 .on_click(cx.listener(|panel, _, _, _| {
                     panel.send_from_snapshot(get_commit_path_command);
                 })),

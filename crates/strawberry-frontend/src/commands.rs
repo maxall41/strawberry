@@ -4,7 +4,7 @@ use gpui::{Action, App, AppContext, Entity, Focusable, Render, SharedString};
 use strawberry_types::{BackendToolType, CommandSender, ToolFrontend, ToolId};
 
 use crate::gui::sidebar::{PanelFactory, ToolPanel, ToolRegistration, ToolSidebar};
-use crate::shortcuts::{PipelineShortcut, get_palette_shortcuts};
+use crate::shortcuts::{AppShortcut, PipelineShortcut, get_palette_shortcuts};
 use crate::tools::FrontendMessageHandler;
 use crate::tools::automatic_segmentation::AutomaticSegmentationView;
 use crate::tools::compositor::CompositorView;
@@ -61,7 +61,7 @@ fn register_tool_kind(
     PalleteCommand {
         label,
         hint: CommandHint::Category("Add tool"),
-        action: Box::new(PipelineShortcut::AddTool(kind).into_action()),
+        action: Box::new(AppShortcut::new(PipelineShortcut::AddTool(kind))),
     }
 }
 

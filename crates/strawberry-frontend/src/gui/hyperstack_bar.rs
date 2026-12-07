@@ -9,7 +9,7 @@ use super::{
     value_control::{ValueControl, ValueControlConfig, ValueControlEvent},
     workspace::{STATUS_BAR_PADDING, STATUS_BAR_ROW_HEIGHT, status_bar_height},
 };
-use crate::shortcuts::HyperstackCommand;
+use crate::shortcuts::HyperstackShortcut;
 
 /// Set a fixed extent width to ensure that all slider bars line up. This value should fit up to 9999 images per dimension.
 const EXTENT_WIDTH: f32 = 40.0;
@@ -178,9 +178,9 @@ impl HyperstackBar {
     }
 
     /// Execute a hyperstack navigation shortcut.
-    pub fn handle_action(&self, action: HyperstackCommand, cx: &mut Context<Self>) {
+    pub fn handle_action(&self, action: HyperstackShortcut, cx: &mut Context<Self>) {
         match action {
-            HyperstackCommand::StepView {
+            HyperstackShortcut::StepView {
                 dimension,
                 direction,
             } => self.step_view(dimension, direction, cx),

@@ -22,7 +22,7 @@ use gui::code_editor::{
     KEY_CONTEXT as CODE_EDITOR_CONTEXT,
 };
 use gui::feedback::{FeedbackModal, render_toast_stack};
-use gui::generic_picker::PickerPaste;
+use gui::generic_picker::{PickerPaste, SEARCH_PICKER_CONTEXT};
 use gui::hyperstack_bar::{HyperstackBar, ViewSelected};
 use gui::hyperstack_importer::{HyperstackImporter, ImporterClosed};
 use gui::icon::Icon;
@@ -44,7 +44,7 @@ use rfd::FileDialog;
 use rust_embed::RustEmbed;
 use shortcuts::{
     AnnotationShortcut, AppShortcut, PipelineShortcut, Quit, ShortcutCommand, ShortcutTarget,
-    ToggleCommandPalette, ViewCommand, get_shortcut_keys,
+    ToggleCommandPalette, ViewShortcut, format_label_with_shortcut,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -303,18 +303,18 @@ impl PrimaryViewer {
     /// Execute a viewer-owned workspace shortcut.
     fn handle_view_command(
         &mut self,
-        command: ViewCommand,
+        command: ViewShortcut,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match command {
-            ViewCommand::OpenFile => Self::open_file_dialog(window, cx),
-            ViewCommand::SaveImage => self.handle_save_image(window, cx),
-            ViewCommand::ZoomIn => self.zoom_in(window, cx),
-            ViewCommand::ZoomOut => self.zoom_out(window, cx),
-            ViewCommand::ZoomFit => self.fit_image(window, cx),
-            ViewCommand::ToggleSidebar => self.toggle_sidebar(window, cx),
-            ViewCommand::ShowTab(tab) => self.show_sidebar_tab(tab, window, cx),
+            ViewShortcut::OpenFile => Self::open_file_dialog(window, cx),
+            ViewShortcut::SaveImage => self.handle_save_image(window, cx),
+            ViewShortcut::ZoomIn => self.zoom_in(window, cx),
+            ViewShortcut::ZoomOut => self.zoom_out(window, cx),
+            ViewShortcut::ZoomFit => self.fit_image(window, cx),
+            ViewShortcut::ToggleSidebar => self.toggle_sidebar(window, cx),
+            ViewShortcut::ShowTab(tab) => self.show_sidebar_tab(tab, window, cx),
         }
     }
 
@@ -560,12 +560,12 @@ impl PrimaryViewer {
                     .child(workspace_button(
                         "open-images",
                         "Open",
-                        ViewCommand::OpenFile.into_action(),
+                        AppShortcut::new(ViewShortcut::OpenFile),
                     ))
                     .child(workspace_button(
                         "save-image",
                         "Export",
-                        ViewCommand::SaveImage.into_action(),
+                        AppShortcut::new(ViewShortcut::SaveImage),
                     )),
             )
             .child(
@@ -577,7 +577,7 @@ impl PrimaryViewer {
                         "zoom-out",
                         Icon::minus(),
                         "Zoom out",
-                        ViewCommand::ZoomOut.into_action(),
+                        AppShortcut::new(ViewShortcut::ZoomOut),
                     ))
                     .child(
                         div()
@@ -591,17 +591,20 @@ impl PrimaryViewer {
                         "zoom-in",
                         Icon::plus(),
                         "Zoom in",
-                        ViewCommand::ZoomIn.into_action(),
+                        AppShortcut::new(ViewShortcut::ZoomIn),
                     ))
                     .child(workspace_button(
                         "zoom-fit",
                         "Fit",
-                        ViewCommand::ZoomFit.into_action(),
+                        AppShortcut::new(ViewShortcut::ZoomFit),
                     ))
                     .child(div().mx_2().h(px(16.)).w(px(1.)).bg(gui::theme::BORDER))
                     .child(workspace_button(
                         "commands",
-                        label_with_shortcut("Commands", ShortcutTarget::ToggleCommandPalette),
+                        format_label_with_shortcut(
+                            "Commands",
+                            ShortcutTarget::ToggleCommandPalette,
+                        ),
                         ToggleCommandPalette,
                     ))
                     .child(workspace_button(
@@ -611,7 +614,7 @@ impl PrimaryViewer {
                         } else {
                             "Show inspector"
                         },
-                        ViewCommand::ToggleSidebar.into_action(),
+                        AppShortcut::new(ViewShortcut::ToggleSidebar),
                     )),
             )
     }
@@ -1330,7 +1333,7 @@ impl PrimaryViewer {
         cx.notify();
     }
 
-    /// Close the command palette and return focus to where it was, such as the importer.
+    /// Close the command palette and return focus to where it was before opening.
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.palette.take().is_none() {
             return;
@@ -1625,7 +1628,6 @@ impl Render for PrimaryViewer {
         let canvas = div()
             .id("image-canvas")
             .relative()
-            .key_context("PrimaryViewer")
             .track_focus(&self.focus_handle(cx))
             .flex_1()
             .min_w_0()
@@ -1688,8 +1690,8 @@ impl Render for PrimaryViewer {
                         .child(div().text_sm().child("Drop images here to get started"))
                         .child(workspace_button(
                             "empty-open",
-                            label_with_shortcut("Open", ViewCommand::OpenFile),
-                            ViewCommand::OpenFile.into_action(),
+                            format_label_with_shortcut("Open", ViewShortcut::OpenFile),
+                            AppShortcut::new(ViewShortcut::OpenFile),
                         )),
                 )
             })
@@ -1720,11 +1722,6 @@ impl Render for PrimaryViewer {
                 },
             )
             .child(self.busy_overlay.clone())
-            .children(
-                window
-                    .pending_input_keystrokes()
-                    .and_then(render_pending_shortcuts),
-            )
             .when_some(activity, |el, activity| {
                 el.child(
                     div()
@@ -1849,18 +1846,15 @@ impl Render for PrimaryViewer {
                         .child(self.render_workspace_sidebar(cx))
                     }),
             )
-            // Paint the importer and command palette over the complete workspace.
+            // Paint the importer, command palette, and pending shortcut guide over the workspace.
             .when_some(self.importer.clone(), gpui::ParentElement::child)
             .when_some(self.palette.clone(), gpui::ParentElement::child)
+            .children(
+                window
+                    .pending_input_keystrokes()
+                    .and_then(render_pending_shortcuts),
+            )
     }
-}
-
-/// Append a shortcut's formatted keys to a button label, e.g. "Open  ⌘O".
-fn label_with_shortcut(label: &str, target: impl Into<ShortcutTarget>) -> SharedString {
-    get_shortcut_keys(target).map_or_else(
-        || SharedString::from(label.to_owned()),
-        |keys| format!("{label}  {keys}").into(),
-    )
 }
 
 /// Build a labeled toolbar button that dispatches an application action.
@@ -1931,13 +1925,13 @@ fn main() -> Result<()> {
             shortcuts::bind_shortcuts(cx);
             // Editing keys local to text widgets, which the shortcut table does not cover.
             cx.bind_keys([
-                KeyBinding::new("secondary-v", PickerPaste, Some("SearchPicker")),
-                KeyBinding::new("secondary-a", EditorSelectAll, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-c", EditorCopy, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-x", EditorCut, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-v", EditorPaste, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-z", EditorUndo, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-shift-z", EditorRedo, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-v", PickerPaste, Some(SEARCH_PICKER_CONTEXT)),
+                KeyBinding::new("cmd-a", EditorSelectAll, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-c", EditorCopy, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-x", EditorCut, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-v", EditorPaste, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-z", EditorUndo, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-shift-z", EditorRedo, Some(CODE_EDITOR_CONTEXT)),
             ]);
 
             cx.set_menus(vec![
@@ -1947,14 +1941,20 @@ fn main() -> Result<()> {
                     MenuItem::action("Quit", Quit),
                 ]),
                 Menu::new("File").items([
-                    MenuItem::action("Load Images…", ViewCommand::OpenFile.into_action()),
-                    MenuItem::action("Save Image…", ViewCommand::SaveImage.into_action()),
+                    MenuItem::action("Load Images…", AppShortcut::new(ViewShortcut::OpenFile)),
+                    MenuItem::action("Save Image…", AppShortcut::new(ViewShortcut::SaveImage)),
                     MenuItem::separator(),
-                    MenuItem::action("Open Pipeline…", PipelineShortcut::Open.into_action()),
-                    MenuItem::action("Save Pipeline…", PipelineShortcut::Save.into_action()),
+                    MenuItem::action("Open Pipeline…", AppShortcut::new(PipelineShortcut::Open)),
+                    MenuItem::action("Save Pipeline…", AppShortcut::new(PipelineShortcut::Save)),
                     MenuItem::separator(),
-                    MenuItem::action("Load Annotations…", AnnotationShortcut::Load.into_action()),
-                    MenuItem::action("Save Annotations…", AnnotationShortcut::Save.into_action()),
+                    MenuItem::action(
+                        "Load Annotations…",
+                        AppShortcut::new(AnnotationShortcut::Load),
+                    ),
+                    MenuItem::action(
+                        "Save Annotations…",
+                        AppShortcut::new(AnnotationShortcut::Save),
+                    ),
                 ]),
             ]);
 
@@ -2059,7 +2059,11 @@ fn main() -> Result<()> {
                     cx.observe_pending_input(window, |_, _, cx| cx.notify())
                         .detach();
                     cx.on_focus_lost(window, |viewer, window, cx| {
-                        viewer.focus_handle.focus(window, cx);
+                        if let Some(importer) = &viewer.importer {
+                            importer.focus_handle(cx).focus(window, cx);
+                        } else {
+                            viewer.focus_handle.focus(window, cx);
+                        }
                     })
                     .detach();
                     cx.on_blur(&raw_primary_viewer.focus_handle, window, |viewer, _, _| {

@@ -25,7 +25,6 @@ use crate::shortcuts::{PipelineShortcut, get_shortcut_keys};
 
 pub type PanelFactory = Rc<dyn Fn(ToolId, &mut Window, &mut App) -> ToolPanel>;
 const SLOT_HEIGHT: f32 = 8.0;
-const KEY_CONTEXT: &str = "ToolSidebar";
 /// Wide enough for a two-digit channel label, so toggles line up in columns as they wrap.
 const CHANNEL_TOGGLE_WIDTH: f32 = 44.0;
 
@@ -162,7 +161,7 @@ impl ToolSidebar {
     }
 
     /// Reveal the sidebar and dismiss its add-tool menu.
-    pub fn reveal(&mut self, cx: &mut Context<Self>) {
+    fn reveal(&mut self, cx: &mut Context<Self>) {
         self.add_menu = None;
         cx.emit(SidebarReveal);
         cx.notify();
@@ -196,7 +195,7 @@ impl ToolSidebar {
     }
 
     /// Request a new tool instance and reveal the sidebar.
-    pub fn add_tool(&mut self, kind: &BackendToolType, cx: &mut Context<Self>) {
+    fn add_tool(&mut self, kind: &BackendToolType, cx: &mut Context<Self>) {
         let (reply, result) = tokio::sync::oneshot::channel();
         let _ = self.sender.send(PipelineCommand::AddTool {
             kind: kind.clone(),
@@ -715,7 +714,6 @@ impl Render for ToolSidebar {
             .flex_col()
             .size_full()
             .min_h_0()
-            .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 if this.add_menu.take().is_some() {

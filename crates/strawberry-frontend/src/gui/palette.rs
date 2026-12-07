@@ -6,7 +6,9 @@ use gpui::{
 };
 
 use super::{
-    generic_picker::{GenericPicker, PickerAction, PickerPaste, picker_surface},
+    generic_picker::{
+        GenericPicker, PickerAction, PickerPaste, build_search_picker_context, picker_surface,
+    },
     theme,
 };
 use crate::commands::PalleteCommand;
@@ -87,7 +89,7 @@ impl Render for CommandPalette {
 
         let card = picker_surface()
             .id("command-palette-card")
-            .key_context("CommandPalette SearchPicker TextInput")
+            .key_context(build_search_picker_context())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &PickerPaste, _, cx| {
                 this.picker.paste(cx);
