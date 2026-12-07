@@ -481,11 +481,13 @@ impl PrimaryViewer {
                         .compact()
                         .label(label)
                         .tooltip_text(format!("{label} pipeline"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.sidebar.update(cx, |_, cx| {
-                                ToolSidebar::pipeline_file(save, window, cx);
-                            });
-                        }))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                this.sidebar.update(cx, |_, cx| {
+                                    ToolSidebar::pipeline_file(save, window, cx);
+                                });
+                            },
+                        ))
                     }))
             }
             SidebarTab::Annotations => {
@@ -2037,11 +2039,12 @@ fn main() -> Result<()> {
                 let viewer = cx.new(|cx| {
                     cx.subscribe(
                         &annotation_panel,
-                        |viewer: &mut PrimaryViewer, _, event: &AnnotationPanelEvent, cx| match event
-                        {
-                            AnnotationPanelEvent::DialogStateChanged => cx.notify(),
-                            AnnotationPanelEvent::Reveal => {
-                                viewer.reveal_sidebar_tab(SidebarTab::Annotations, cx);
+                        |viewer: &mut PrimaryViewer, _, event: &AnnotationPanelEvent, cx| {
+                            match event {
+                                AnnotationPanelEvent::DialogStateChanged => cx.notify(),
+                                AnnotationPanelEvent::Reveal => {
+                                    viewer.reveal_sidebar_tab(SidebarTab::Annotations, cx);
+                                }
                             }
                         },
                     )

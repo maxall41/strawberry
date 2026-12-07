@@ -146,3 +146,7 @@ Do not add superflous text to the UI describing how the internals of Strawberry 
 ## Struct comments
 
 If the fields of a given struct do not have comments, do not add comments to newly added fields. If the fields of a given struct have comments, then all newly added fields should also have comments.
+
+## Verification
+
+- Always run `cargo fmt --all` before finishing.

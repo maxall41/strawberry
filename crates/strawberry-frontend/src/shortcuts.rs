@@ -1,6 +1,9 @@
 use std::{collections::HashMap, ops::RangeInclusive, rc::Rc, sync::OnceLock};
 
-use gpui::{Action, App, DummyKeyboardMapper, KeyBinding, KeyBindingContextPredicate, Keystroke, SharedString};
+use gpui::{
+    Action, App, DummyKeyboardMapper, KeyBinding, KeyBindingContextPredicate, Keystroke,
+    SharedString,
+};
 use strawberry_types::{AnnotationLayerKind, BackendToolType, Dimension, ManualAnnotationTool};
 
 use crate::gui::{actions::actions, tool_panel::ListDirection, workspace::SidebarTab};
@@ -274,7 +277,11 @@ const fn leaf(keys: &'static str, label: &'static str, target: ShortcutTarget) -
 
 /// Describe a view shortcut leaf.
 const fn view_leaf(keys: &'static str, label: &'static str, command: ViewCommand) -> ShortcutNode {
-    leaf(keys, label, ShortcutTarget::Command(ShortcutCommand::View(command)))
+    leaf(
+        keys,
+        label,
+        ShortcutTarget::Command(ShortcutCommand::View(command)),
+    )
 }
 
 /// Describe a hyperstack navigation shortcut leaf.
@@ -338,15 +345,15 @@ const fn group(
     }
 }
 
-const TOOL_CHANNEL_SHORTCUTS: &[ShortcutNode] = &[numbered(
-    "Toggle Tool Input Channel",
-    |channel| ShortcutCommand::Pipeline(PipelineShortcut::ToggleInputChannel(channel)),
-)];
+const TOOL_CHANNEL_SHORTCUTS: &[ShortcutNode] =
+    &[numbered("Toggle Tool Input Channel", |channel| {
+        ShortcutCommand::Pipeline(PipelineShortcut::ToggleInputChannel(channel))
+    })];
 
-const COMPOSITE_CHANNEL_SHORTCUTS: &[ShortcutNode] = &[numbered(
-    "Toggle Composite Channel",
-    |channel| ShortcutCommand::Pipeline(PipelineShortcut::ToggleCompositeChannel(channel)),
-)];
+const COMPOSITE_CHANNEL_SHORTCUTS: &[ShortcutNode] =
+    &[numbered("Toggle Composite Channel", |channel| {
+        ShortcutCommand::Pipeline(PipelineShortcut::ToggleCompositeChannel(channel))
+    })];
 
 const PIPELINE_SHORTCUTS: &[ShortcutNode] = &[
     pipeline_leaf("s", "Save Pipeline", PipelineShortcut::Save),
@@ -362,7 +369,11 @@ const PIPELINE_SHORTCUTS: &[ShortcutNode] = &[
         PipelineShortcut::SelectAdjacent(ListDirection::Up),
     ),
     pipeline_leaf("a", "Add Tool", PipelineShortcut::OpenAddMenu),
-    pipeline_leaf("d", "Remove Selected Tool", PipelineShortcut::RemoveSelected),
+    pipeline_leaf(
+        "d",
+        "Remove Selected Tool",
+        PipelineShortcut::RemoveSelected,
+    ),
     numbered("Select Tool", |index| {
         ShortcutCommand::Pipeline(PipelineShortcut::SelectAt(index))
     }),
@@ -572,10 +583,8 @@ fn collect_index_nodes(
             } => {
                 let leaf_display: Vec<String> =
                     keys.split_whitespace().map(format_keystroke).collect();
-                let full_display: SharedString = [prefix_display, &leaf_display]
-                    .concat()
-                    .join(" ")
-                    .into();
+                let full_display: SharedString =
+                    [prefix_display, &leaf_display].concat().join(" ").into();
                 index
                     .keys_by_target
                     .insert(target.clone(), full_display.clone());

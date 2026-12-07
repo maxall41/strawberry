@@ -333,8 +333,9 @@ impl AnnotationPanel {
     ) -> bool {
         match action {
             AnnotationShortcut::NavigateCounts { forward } => {
-                return self
-                    .send_from_snapshot(|snapshot| get_count_navigation_command(snapshot, forward));
+                return self.send_from_snapshot(|snapshot| {
+                    get_count_navigation_command(snapshot, forward)
+                });
             }
             AnnotationShortcut::Save => self.open_save_dialog(window, cx),
             AnnotationShortcut::Load => self.open_load_dialog(window, cx),
@@ -1402,10 +1403,12 @@ impl AnnotationPanel {
                 .w_full()
                 .label("Commit path")
                 .disabled(traces.current_path_segments.is_empty())
-                .tooltip_text(get_shortcut_keys(AnnotationShortcut::CommitPath).map_or_else(
-                    || "Commit segments to a path".to_owned(),
-                    |keys| format!("Commit segments to a path ({keys})"),
-                ))
+                .tooltip_text(
+                    get_shortcut_keys(AnnotationShortcut::CommitPath).map_or_else(
+                        || "Commit segments to a path".to_owned(),
+                        |keys| format!("Commit segments to a path ({keys})"),
+                    ),
+                )
                 .on_click(cx.listener(|panel, _, _, _| {
                     panel.send_from_snapshot(get_commit_path_command);
                 })),

@@ -189,12 +189,7 @@ impl HyperstackBar {
 
     /// Move the view to the next or previous image along `dimension`, wrapping at either end,
     /// and report the selection.
-    fn step_view(
-        &self,
-        dimension: Dimension,
-        direction: ListDirection,
-        cx: &mut Context<Self>,
-    ) {
+    fn step_view(&self, dimension: Dimension, direction: ListDirection, cx: &mut Context<Self>) {
         let current = self.coordinates.get(dimension);
         let extent = self.shape.get_extent(dimension);
         let Some(index) =

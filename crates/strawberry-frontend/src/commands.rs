@@ -198,20 +198,18 @@ pub fn install(
             tx.clone(),
             SobelView::new,
         ),
-        register_tool(
-            cx,
-            sidebar,
-            BackendToolType::ZStack,
-            tx,
-            ZStackView::new,
-        ),
+        register_tool(cx, sidebar, BackendToolType::ZStack, tx, ZStackView::new),
     ];
 
-    commands.extend(get_palette_shortcuts().iter().map(|shortcut| PalleteCommand {
-        label: shortcut.label,
-        hint: CommandHint::Shortcut(shortcut.keys.clone()),
-        action: shortcut.target.to_action(),
-    }));
+    commands.extend(
+        get_palette_shortcuts()
+            .iter()
+            .map(|shortcut| PalleteCommand {
+                label: shortcut.label,
+                hint: CommandHint::Shortcut(shortcut.keys.clone()),
+                action: shortcut.target.to_action(),
+            }),
+    );
 
     commands.into()
 }
