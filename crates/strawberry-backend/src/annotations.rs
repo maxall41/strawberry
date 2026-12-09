@@ -82,7 +82,7 @@ struct ManualLayer {
 struct CountReview {
     layer: AnnotationLayerTarget,
     position: Position,
-    type_id: u16,
+    type_id: usize,
     index: usize,
 }
 
@@ -95,7 +95,7 @@ struct TraceAnchor {
 struct Lasso {
     target: CanvasTarget,
     layer: ManualLayerId,
-    type_id: u16,
+    type_id: usize,
     points: Vec<(u64, u64)>,
 }
 
@@ -122,7 +122,7 @@ pub struct AnnotationEditor {
     hidden_generated: HashSet<AnnotationLayerId>,
     selection: HashMap<AnnotationGrid, AnnotationLayerKey>,
     last_targets: HashMap<(AnnotationGrid, AnnotationLayerKind), ManualLayerId>,
-    selected_types: HashMap<AnnotationLayerKey, u16>,
+    selected_types: HashMap<AnnotationLayerKey, usize>,
     mode: Option<ManualAnnotationTool>,
     active_input: Option<ActiveInput>,
     review: Option<CountReview>,
@@ -245,11 +245,7 @@ impl AnnotationEditor {
     }
 
     /// Select a layer on the displayed grid and remember compatible edit targets.
-    fn select_layer(
-        &mut self,
-        key: AnnotationLayerKey,
-        context: &AnnotationContext,
-    ) -> Result<()> {
+    fn select_layer(&mut self, key: AnnotationLayerKey, context: &AnnotationContext) -> Result<()> {
         let grid = context.target.grid;
         let compatible = match key {
             AnnotationLayerKey::Manual(id) => {
@@ -257,7 +253,8 @@ impl AnnotationEditor {
                 let kind = layer.records.get_kind();
                 let visible = layer.visible;
                 self.last_targets.insert((grid, kind), id);
-                self.mode.is_none_or(|mode| mode.get_kind() == kind && visible)
+                self.mode
+                    .is_none_or(|mode| mode.get_kind() == kind && visible)
             }
             AnnotationLayerKey::Generated(id) => {
                 context.get_generated(id)?;

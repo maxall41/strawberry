@@ -14,7 +14,7 @@ use super::{
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CountData {
     pub position: (u64, u64),
-    pub size: u16,
+    pub size: usize,
 }
 
 pub type TraceSegment = Vec<(u64, u64)>;
@@ -139,14 +139,14 @@ impl CountType {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CountAnnotations {
-    pub counts: PerPosition<HashMap<u16, Vec<CountData>>>,
-    pub types: HashMap<u16, CountType>,
+    pub counts: PerPosition<HashMap<usize, Vec<CountData>>>,
+    pub types: HashMap<usize, CountType>,
 }
 
 impl CountAnnotations {
     /// Return whether `type_id` exists and is currently visible on the canvas.
     #[must_use]
-    pub fn is_type_visible(&self, type_id: u16) -> bool {
+    pub fn is_type_visible(&self, type_id: usize) -> bool {
         self.types.get(&type_id).is_some_and(|kind| kind.visible)
     }
 }
@@ -411,7 +411,7 @@ pub struct AnnotationLayerSummary {
 
 #[derive(Clone, Debug)]
 pub struct CountTypeSummary {
-    pub id: u16,
+    pub id: usize,
     pub name: String,
     pub visible: bool,
 }
@@ -421,8 +421,8 @@ pub struct CountTypeSummary {
 pub enum AnnotationDetails {
     Counts {
         types: Vec<CountTypeSummary>,
-        active_type: Option<u16>,
-        counts: HashMap<u16, Vec<CountData>>,
+        active_type: Option<usize>,
+        counts: HashMap<usize, Vec<CountData>>,
         review_index: Option<usize>,
     },
     Traces(PositionTraces),

@@ -77,12 +77,11 @@ impl ToolBackend for Decomposer {
             match message {
                 DecomposerMessage::ToggleVisibility(channel_index) => {
                     let mut mutated = self.state.enabled_channels.clone();
-                    let index = usize::from(channel_index);
 
-                    if index >= mutated.len() {
+                    if channel_index >= mutated.len() {
                         let error_msg = format!(
                             "Decomposer: Channel index {} out of bounds (max: {})",
-                            index,
+                            channel_index,
                             mutated.len()
                         );
                         self.base
@@ -91,7 +90,7 @@ impl ToolBackend for Decomposer {
                         return Err(anyhow!(error_msg));
                     }
 
-                    if let Some(channel) = mutated.get_mut(index) {
+                    if let Some(channel) = mutated.get_mut(channel_index) {
                         *channel = !*channel;
                     }
                     self.state.enabled_channels = mutated;

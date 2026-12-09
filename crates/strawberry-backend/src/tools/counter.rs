@@ -16,7 +16,7 @@ use super::{
     cache::ToolCache,
 };
 
-const DETECTION_TYPE: u16 = 1;
+const DETECTION_TYPE: usize = 1;
 
 pub struct Counter {
     state: CounterState,
@@ -38,7 +38,7 @@ fn detect_blob_centroids(image: &RgbaImage) -> Result<Vec<CountData>> {
                     sum_x.checked_div(count).unwrap_or_default(),
                     sum_y.checked_div(count).unwrap_or_default(),
                 ),
-                size: u16::try_from(count).unwrap_or(u16::MAX),
+                size: pixels.len(),
             })
         })
         .collect()
@@ -69,7 +69,7 @@ impl ToolBackend for Counter {
         images: ImageCollection,
         report_planes: ReportPlaneProgress,
     ) -> Result<StageOutput> {
-        let mut detected = PerPosition::<HashMap<u16, Vec<CountData>>>::default();
+        let mut detected = PerPosition::<HashMap<usize, Vec<CountData>>>::default();
         let planes = images.get_shape().coordinates().zip(images.planes());
         for (coordinates, plane) in planes.report_progress(report_planes) {
             let counts = detect_blob_centroids(plane)?;

@@ -127,6 +127,8 @@ GOOD: `ensure_no_stage_gpu_errors` -- this name makes the purpose of the functio
 
 All functions should have a one to two line doc comment simply explaining their function. This comment should be clear and simply worded, while not being reductive. Multiple revisions of comments advised.
 
+If the fields of a given struct do not have comments, do not add comments to newly added fields. If the fields of a given struct have comments, then all newly added fields should also have comments.
+
 ## Unit Tests
 
 You may only add unit tests transitivley; they must be removed after you are done testing, unless otherwise informed.
@@ -143,9 +145,9 @@ Do NOT write custom SVG icons. Use phosphor icons instead: https://phosphoricons
 
 Do not add superflous text to the UI describing how the internals of Strawberry function, how to interpret results, or anything else not required to make the UI clear and readable.
 
-## Struct comments
+## Integer types
 
-If the fields of a given struct do not have comments, do not add comments to newly added fields. If the fields of a given struct have comments, then all newly added fields should also have comments.
+For reasons of maintanability and avoiding casts, avoid the use of a u8 or u16s in strawberry-frontend, strawberry-types, and strawberry-backend; use usize instead. Just because something will never need to store a value >~65000 does not mean you should use a usize, unless that value is performance sensitive--but the vast majority are not. You may use a u8 or u16 if a downstream library requires that, but convert at edges.
 
 ## Verification
 

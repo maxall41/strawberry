@@ -42,10 +42,6 @@ impl CompositorView {
 
     /// Send a channel visibility change to the backend.
     fn toggle_channel(&self, channel_index: usize, _window: &mut Window, _cx: &mut Context<Self>) {
-        let Ok(channel_index) = u16::try_from(channel_index) else {
-            eprintln!("Channel index exceeds the backend command range");
-            return;
-        };
         if let Err(e) = self
             .base
             .send_to_backend(PipelineObjectMessage::CompositorMessage(

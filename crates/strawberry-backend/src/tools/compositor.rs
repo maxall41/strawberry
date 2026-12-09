@@ -78,14 +78,13 @@ impl ToolBackend for Compositor {
             match message {
                 CompositorMessage::ToggleVisibility(channel_index) => {
                     let mut mutated = self.state.enabled_channels.clone();
-                    let index = usize::from(channel_index);
                     // Toggles kept for channels of an earlier, wider image are not shown, so
                     // they must not change either.
                     let channel_count = self.state.channel_count.min(mutated.len());
 
-                    if index >= channel_count {
+                    if channel_index >= channel_count {
                         let error_msg = format!(
-                            "Compositor: Channel index {index} out of bounds for {channel_count} channel(s)"
+                            "Compositor: Channel index {channel_index} out of bounds for {channel_count} channel(s)"
                         );
                         self.base
                             .events
@@ -93,7 +92,7 @@ impl ToolBackend for Compositor {
                         return Err(anyhow!(error_msg));
                     }
 
-                    if let Some(channel) = mutated.get_mut(index) {
+                    if let Some(channel) = mutated.get_mut(channel_index) {
                         *channel = !*channel;
                     }
 

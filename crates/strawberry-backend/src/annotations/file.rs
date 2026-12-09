@@ -56,13 +56,13 @@ impl LayerPayload {
 
 #[derive(Serialize, Deserialize)]
 struct CountTypeEntry {
-    id: u16,
+    id: usize,
     name: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CountGroup {
-    type_id: u16,
+    type_id: usize,
     markers: Vec<CountData>,
 }
 
@@ -166,7 +166,10 @@ pub(super) fn save_layer(
 }
 
 /// Build the serialized count payload with deterministic type and position ordering.
-fn build_count_payload(counts: &CountAnnotations, images: &ImageCollection) -> Result<LayerPayload> {
+fn build_count_payload(
+    counts: &CountAnnotations,
+    images: &ImageCollection,
+) -> Result<LayerPayload> {
     let positions = counts
         .counts
         .iter()
@@ -270,7 +273,7 @@ fn read_count_positions(
             "Duplicate count type {id}"
         );
     }
-    let mut counts = PerPosition::<HashMap<u16, Vec<CountData>>>::default();
+    let mut counts = PerPosition::<HashMap<usize, Vec<CountData>>>::default();
     let mut seen = HashSet::new();
     for entry in positions {
         let position = entry.validate(&mut seen, images)?;
@@ -303,7 +306,10 @@ fn read_count_positions(
             }
         }
     }
-    Ok(AnnotationRecords::Counts(CountAnnotations { counts, types }))
+    Ok(AnnotationRecords::Counts(CountAnnotations {
+        counts,
+        types,
+    }))
 }
 
 /// Reconstruct paths while preserving segment order and checking every point.

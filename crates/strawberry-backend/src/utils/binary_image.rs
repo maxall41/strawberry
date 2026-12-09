@@ -31,11 +31,11 @@ impl Image for BinaryImageWrapper<'_> {
         }
         let pixel = self.image.get_pixel(x, y);
         pixel[3] > 0
-            && u16::from(pixel[0])
-                .saturating_add(u16::from(pixel[1]))
-                .saturating_add(u16::from(pixel[2]))
+            && usize::from(pixel[0])
+                .saturating_add(usize::from(pixel[1]))
+                .saturating_add(usize::from(pixel[2]))
                 .checked_div(3)
                 .unwrap_or_default()
-                > u16::from(self.threshold)
+                > usize::from(self.threshold)
     }
 }

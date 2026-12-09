@@ -20,14 +20,14 @@ const DELETE_RADIUS: u64 = 6;
 #[derive(Clone, Copy)]
 struct ActiveCountTarget {
     layer: ManualLayerId,
-    type_id: u16,
+    type_id: usize,
 }
 
 /// Outcome of applying a count-layer mutation.
 enum CountEditOutcome {
     Changed,
-    SelectedType(u16),
-    DeletedType(u16),
+    SelectedType(usize),
+    DeletedType(usize),
 }
 
 impl AnnotationEditor {
@@ -236,7 +236,7 @@ impl AnnotationEditor {
         &self,
         layer: AnnotationLayerKey,
         counts: &CountAnnotations,
-    ) -> Option<u16> {
+    ) -> Option<usize> {
         self.selected_types
             .get(&layer)
             .copied()
@@ -249,7 +249,7 @@ impl AnnotationEditor {
         &self,
         layer: AnnotationLayerTarget,
         position: Position,
-        type_id: u16,
+        type_id: usize,
     ) -> Option<usize> {
         self.review
             .filter(|review| {
@@ -309,7 +309,7 @@ impl AnnotationEditor {
     fn select_count_type(
         &mut self,
         target: AnnotationLayerTarget,
-        type_id: u16,
+        type_id: usize,
         context: &AnnotationContext,
     ) -> Result<()> {
         let (_, records) = self.get_records(target, context)?;
@@ -325,7 +325,7 @@ impl AnnotationEditor {
     }
 
     /// Record a newly chosen count type, clearing active input and review if it changed.
-    fn apply_selected_count_type(&mut self, layer: AnnotationLayerKey, type_id: u16) {
+    fn apply_selected_count_type(&mut self, layer: AnnotationLayerKey, type_id: usize) {
         if self.selected_types.insert(layer, type_id) != Some(type_id) {
             self.cancel_input();
             self.review = None;
@@ -336,7 +336,7 @@ impl AnnotationEditor {
     fn review_count(
         &mut self,
         target: AnnotationLayerTarget,
-        type_id: u16,
+        type_id: usize,
         index: usize,
         context: &AnnotationContext,
     ) -> Result<ImagePoint> {
@@ -415,7 +415,11 @@ fn get_traces_mut(
 }
 
 /// Return markers of the requested type at the viewed position.
-pub(super) fn get_markers(counts: &CountAnnotations, position: Position, type_id: u16) -> &[CountData] {
+pub(super) fn get_markers(
+    counts: &CountAnnotations,
+    position: Position,
+    type_id: usize,
+) -> &[CountData] {
     counts
         .counts
         .get_position(position)
@@ -431,10 +435,12 @@ fn edit_counts(
 ) -> Result<CountEditOutcome> {
     match *edit {
         AnnotationEdit::AddCountType => {
-            let id = (1..=u16::MAX)
+            let id = (1..=usize::MAX)
                 .find(|id| !counts.types.contains_key(id))
                 .context("Too many count types")?;
-            counts.types.insert(id, CountType::new(format!("Type {id}")));
+            counts
+                .types
+                .insert(id, CountType::new(format!("Type {id}")));
             Ok(CountEditOutcome::SelectedType(id))
         }
         AnnotationEdit::DeleteCountType(id) => {
