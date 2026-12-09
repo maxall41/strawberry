@@ -166,10 +166,7 @@ pub(super) fn save_layer(
 }
 
 /// Build the serialized count payload with deterministic type and position ordering.
-fn build_count_payload(
-    counts: &CountAnnotations,
-    images: &ImageCollection,
-) -> Result<LayerPayload> {
+fn build_count_payload(counts: &CountAnnotations, images: &ImageCollection) -> Result<LayerPayload> {
     let positions = counts
         .counts
         .iter()
@@ -306,10 +303,7 @@ fn read_count_positions(
             }
         }
     }
-    Ok(AnnotationRecords::Counts(CountAnnotations {
-        counts,
-        types,
-    }))
+    Ok(AnnotationRecords::Counts(CountAnnotations { counts, types }))
 }
 
 /// Reconstruct paths while preserving segment order and checking every point.

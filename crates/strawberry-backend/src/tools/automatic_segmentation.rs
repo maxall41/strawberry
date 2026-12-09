@@ -1562,11 +1562,7 @@ impl ToolBackend for AutomaticSegmentation {
             AutomaticSegmentationMessage::SetClassColor(id, color) => {
                 !importing
                     && self.state.output_mode == SegmentationOutputMode::ClassColors
-                    && self
-                        .state
-                        .classes
-                        .get(id)
-                        .is_some_and(|c| c.color != *color)
+                    && self.state.classes.get(id).is_some_and(|c| c.color != *color)
             }
             AutomaticSegmentationMessage::DeleteClass(id) => {
                 !importing && self.state.classes.len() > 2 && self.state.classes.contains_key(id)

@@ -76,9 +76,10 @@ impl BackendToolType {
     #[must_use]
     pub const fn get_channel_handling(&self) -> ChannelHandling {
         match self {
-            Self::AutomaticSegmentation | Self::Compositor | Self::Decomposer | Self::ZStack => {
-                ChannelHandling::WholeInput
-            }
+            Self::AutomaticSegmentation
+            | Self::Compositor
+            | Self::Decomposer
+            | Self::ZStack => ChannelHandling::WholeInput,
             Self::Counter => ChannelHandling::Selected(ChannelCaching::Together),
             Self::Contrast
             | Self::DifferenceOfGaussians

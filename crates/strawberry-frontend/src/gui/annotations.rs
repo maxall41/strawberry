@@ -114,10 +114,7 @@ impl AnnotationPanel {
         segmentation_labeling: bool,
         cx: &mut Context<Self>,
     ) {
-        let previous_generation = self
-            .frame
-            .as_ref()
-            .map(|frame| frame.target.load_generation);
+        let previous_generation = self.frame.as_ref().map(|frame| frame.target.load_generation);
         if previous_generation != Some(target.load_generation) {
             self.rename = None;
         }
@@ -131,8 +128,12 @@ impl AnnotationPanel {
         }
         let old_snapshot = self.frame.as_ref().map(|frame| &frame.snapshot);
         let old_review = old_snapshot.and_then(|previous| get_review_index(previous));
-        let old_selected = old_snapshot
-            .and_then(|previous| previous.selected.as_ref().map(|selected| selected.target));
+        let old_selected = old_snapshot.and_then(|previous| {
+            previous
+                .selected
+                .as_ref()
+                .map(|selected| selected.target)
+        });
         let new_selected = snapshot.selected.as_ref().map(|selected| selected.target);
         if let Some(index) = get_review_index(&snapshot)
             && (old_review != Some(index) || old_selected != new_selected)
@@ -244,13 +245,15 @@ impl AnnotationPanel {
         cx: &mut Context<Self>,
     ) {
         let key = AnnotationLayerKey::Manual(target.id);
-        let keys: Vec<_> = self.get_snapshot().map_or_default(|snapshot| {
-            snapshot
-                .layers
-                .iter()
-                .map(|layer| layer.target.get_key())
-                .collect()
-        });
+        let keys: Vec<_> = self
+            .get_snapshot()
+            .map_or_default(|snapshot| {
+                snapshot
+                    .layers
+                    .iter()
+                    .map(|layer| layer.target.get_key())
+                    .collect()
+            });
         if keys.contains(&key) {
             self.layer_focus.focus(key, window, cx);
         } else {
@@ -479,10 +482,9 @@ impl AnnotationPanel {
             return;
         };
         let ids: Vec<_> = types.iter().map(|kind| kind.id).collect();
-        let current = self
-            .count_type_focus
-            .focused_index(&ids, window)
-            .or_else(|| active_type.and_then(|active| ids.iter().position(|&id| id == active)));
+        let current = self.count_type_focus.focused_index(&ids, window).or_else(|| {
+            active_type.and_then(|active| ids.iter().position(|&id| id == active))
+        });
         let Some(index) = tool_panel::next_list_index(current, ids.len(), direction) else {
             return;
         };

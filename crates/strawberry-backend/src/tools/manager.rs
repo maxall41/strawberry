@@ -193,8 +193,7 @@ impl ToolInstance {
     }
     /// Force-publish the current state so cancelled frontend controls snap back.
     pub fn republish_state(&self) {
-        self.tool_state_sender
-            .send_replace(self.backend.get_state());
+        self.tool_state_sender.send_replace(self.backend.get_state());
     }
     /// Replace the channel selection with one read from a pipeline archive, where `None` means
     /// every channel.
@@ -475,8 +474,7 @@ impl ToolManager {
                 let Some(tool) = self.tools.get_mut(id) else {
                     return Vec::new();
                 };
-                if !tool.is_active_stage()
-                    || !tool.preview_message_affects_downstream_images(message)
+                if !tool.is_active_stage() || !tool.preview_message_affects_downstream_images(message)
                 {
                     return Vec::new();
                 }

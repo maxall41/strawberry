@@ -16,7 +16,10 @@ impl ToolEvents {
     }
     /// Return the number of queued frontend events.
     pub fn len(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
     /// Return whether no frontend events are currently queued.
     pub fn is_empty(&self) -> bool {

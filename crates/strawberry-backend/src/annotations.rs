@@ -245,7 +245,11 @@ impl AnnotationEditor {
     }
 
     /// Select a layer on the displayed grid and remember compatible edit targets.
-    fn select_layer(&mut self, key: AnnotationLayerKey, context: &AnnotationContext) -> Result<()> {
+    fn select_layer(
+        &mut self,
+        key: AnnotationLayerKey,
+        context: &AnnotationContext,
+    ) -> Result<()> {
         let grid = context.target.grid;
         let compatible = match key {
             AnnotationLayerKey::Manual(id) => {
@@ -253,8 +257,7 @@ impl AnnotationEditor {
                 let kind = layer.records.get_kind();
                 let visible = layer.visible;
                 self.last_targets.insert((grid, kind), id);
-                self.mode
-                    .is_none_or(|mode| mode.get_kind() == kind && visible)
+                self.mode.is_none_or(|mode| mode.get_kind() == kind && visible)
             }
             AnnotationLayerKey::Generated(id) => {
                 context.get_generated(id)?;

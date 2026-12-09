@@ -237,8 +237,7 @@ impl PrimaryViewer {
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.layout.sidebar_visible = !self.layout.sidebar_visible;
         if !self.layout.sidebar_visible {
-            self.annotation_panel
-                .update(cx, AnnotationPanel::cancel_rename);
+            self.annotation_panel.update(cx, AnnotationPanel::cancel_rename);
         }
         self.pressed_keys.clear();
         self.focus_handle.focus(window, cx);
@@ -467,29 +466,25 @@ impl PrimaryViewer {
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
         match tab {
-            SidebarTab::Pipeline => {
-                div()
-                    .flex()
-                    .gap_1()
-                    .children([(false, "Load"), (true, "Save")].map(|(save, label)| {
-                        Button::new(if save {
-                            "save-pipeline"
-                        } else {
-                            "load-pipeline"
-                        })
-                        .variant(ButtonVariant::Ghost)
-                        .compact()
-                        .label(label)
-                        .tooltip_text(format!("{label} pipeline"))
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                this.sidebar.update(cx, |_, cx| {
-                                    ToolSidebar::pipeline_file(save, window, cx);
-                                });
-                            },
-                        ))
+            SidebarTab::Pipeline => div()
+                .flex()
+                .gap_1()
+                .children([(false, "Load"), (true, "Save")].map(|(save, label)| {
+                    Button::new(if save {
+                        "save-pipeline"
+                    } else {
+                        "load-pipeline"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .compact()
+                    .label(label)
+                    .tooltip_text(format!("{label} pipeline"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.sidebar.update(cx, |_, cx| {
+                            ToolSidebar::pipeline_file(save, window, cx);
+                        });
                     }))
-            }
+                })),
             SidebarTab::Annotations => {
                 let panel = self.annotation_panel.read(cx);
                 let can_load = panel.can_load();
