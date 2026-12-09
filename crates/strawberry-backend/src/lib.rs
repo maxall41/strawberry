@@ -497,7 +497,7 @@ impl Pipeline {
             }
             PipelineCommand::SubscribeTool { id, reply } => self.handle_subscribe_tool(id, reply),
             PipelineCommand::SavePipeline { path, reply } => {
-                self.handle_save_pipeline(&path, reply)
+                self.handle_save_pipeline(&path, reply);
             }
             PipelineCommand::LoadPipeline { path, cli, reply } => {
                 self.handle_load_pipeline(&path, cli, reply, pending_processing_from)
