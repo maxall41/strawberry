@@ -234,6 +234,50 @@ impl LeafShortcut {
         }
     }
 
+    /// Create a view shortcut leaf.
+    const fn view(keys: &'static str, label: &'static str, command: ViewShortcut) -> Self {
+        Self::new(
+            keys,
+            label,
+            ShortcutTarget::Command(ShortcutCommand::View(command)),
+        )
+    }
+
+    /// Create a hyperstack navigation shortcut leaf.
+    const fn hyperstack(
+        keys: &'static str,
+        label: &'static str,
+        command: HyperstackShortcut,
+    ) -> Self {
+        Self::new(
+            keys,
+            label,
+            ShortcutTarget::Command(ShortcutCommand::Hyperstack(command)),
+        )
+    }
+
+    /// Create a pipeline shortcut leaf.
+    const fn pipeline(keys: &'static str, label: &'static str, command: PipelineShortcut) -> Self {
+        Self::new(
+            keys,
+            label,
+            ShortcutTarget::Command(ShortcutCommand::Pipeline(command)),
+        )
+    }
+
+    /// Create an annotation shortcut leaf.
+    const fn annotation(
+        keys: &'static str,
+        label: &'static str,
+        command: AnnotationShortcut,
+    ) -> Self {
+        Self::new(
+            keys,
+            label,
+            ShortcutTarget::Command(ShortcutCommand::Annotation(command)),
+        )
+    }
+
     /// Override the GPUI key-binding context predicate for this leaf.
     const fn with_context(mut self, context: Option<&'static str>) -> Self {
         self.context = context;
@@ -267,58 +311,6 @@ enum ShortcutNode {
     },
 }
 
-/// Describe a view shortcut leaf.
-const fn view_leaf(keys: &'static str, label: &'static str, command: ViewShortcut) -> ShortcutNode {
-    LeafShortcut::new(
-        keys,
-        label,
-        ShortcutTarget::Command(ShortcutCommand::View(command)),
-    )
-    .into_node()
-}
-
-/// Describe a hyperstack navigation shortcut leaf.
-const fn hyperstack_leaf(
-    keys: &'static str,
-    label: &'static str,
-    command: HyperstackShortcut,
-) -> ShortcutNode {
-    LeafShortcut::new(
-        keys,
-        label,
-        ShortcutTarget::Command(ShortcutCommand::Hyperstack(command)),
-    )
-    .into_node()
-}
-
-/// Describe a pipeline shortcut leaf.
-const fn pipeline_leaf(
-    keys: &'static str,
-    label: &'static str,
-    command: PipelineShortcut,
-) -> ShortcutNode {
-    LeafShortcut::new(
-        keys,
-        label,
-        ShortcutTarget::Command(ShortcutCommand::Pipeline(command)),
-    )
-    .into_node()
-}
-
-/// Describe an annotation shortcut leaf.
-const fn annotation_leaf(
-    keys: &'static str,
-    label: &'static str,
-    command: AnnotationShortcut,
-) -> ShortcutNode {
-    LeafShortcut::new(
-        keys,
-        label,
-        ShortcutTarget::Command(ShortcutCommand::Annotation(command)),
-    )
-    .into_node()
-}
-
 /// Describe a shortcut followed by a digit from 1 to 9; the palette cannot offer it.
 const fn numbered(label: &'static str, build: fn(usize) -> ShortcutCommand) -> ShortcutNode {
     ShortcutNode::Numbered {
@@ -346,140 +338,160 @@ const TOOL_CHANNEL_SHORTCUTS: &[ShortcutNode] = &[numbered("Toggle Channel", |ch
 })];
 
 const PIPELINE_SHORTCUTS: &[ShortcutNode] = &[
-    pipeline_leaf("s", "Save Pipeline", PipelineShortcut::Save),
-    pipeline_leaf("o", "Open Pipeline", PipelineShortcut::Open),
-    pipeline_leaf(
+    LeafShortcut::pipeline("s", "Save Pipeline", PipelineShortcut::Save).into_node(),
+    LeafShortcut::pipeline("o", "Open Pipeline", PipelineShortcut::Open).into_node(),
+    LeafShortcut::pipeline(
         "]",
         "Select Next Tool",
         PipelineShortcut::SelectAdjacent(ListDirection::Down),
-    ),
-    pipeline_leaf(
+    )
+    .into_node(),
+    LeafShortcut::pipeline(
         "[",
         "Select Previous Tool",
         PipelineShortcut::SelectAdjacent(ListDirection::Up),
-    ),
-    pipeline_leaf("a", "Add Tool", PipelineShortcut::OpenAddMenu),
-    pipeline_leaf(
+    )
+    .into_node(),
+    LeafShortcut::pipeline("a", "Add Tool", PipelineShortcut::OpenAddMenu).into_node(),
+    LeafShortcut::pipeline(
         "d",
         "Remove Selected Tool",
         PipelineShortcut::RemoveSelected,
-    ),
+    )
+    .into_node(),
     numbered("Select Tool", |index| {
         ShortcutCommand::Pipeline(PipelineShortcut::SelectAt(index))
     }),
-    pipeline_leaf("e", "Toggle Selected Tool", PipelineShortcut::ToggleEnabled),
+    LeafShortcut::pipeline("e", "Toggle Selected Tool", PipelineShortcut::ToggleEnabled)
+        .into_node(),
     group("c", "Toggle Channels", TOOL_CHANNEL_SHORTCUTS),
 ];
 
 const ANNOTATION_SHORTCUTS: &[ShortcutNode] = &[
-    annotation_leaf("s", "Save Annotations", AnnotationShortcut::Save),
-    annotation_leaf("o", "Load Annotations", AnnotationShortcut::Load),
-    annotation_leaf(
+    LeafShortcut::annotation("s", "Save Annotations", AnnotationShortcut::Save).into_node(),
+    LeafShortcut::annotation("o", "Load Annotations", AnnotationShortcut::Load).into_node(),
+    LeafShortcut::annotation(
         "]",
         "Select Next Layer",
         AnnotationShortcut::SelectAdjacentLayer(ListDirection::Down),
-    ),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation(
         "[",
         "Select Previous Layer",
         AnnotationShortcut::SelectAdjacentLayer(ListDirection::Up),
-    ),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation(
         "v",
         "Toggle Layer Visibility",
         AnnotationShortcut::ToggleLayerVisibility,
-    ),
-    annotation_leaf("r", "Rename Layer", AnnotationShortcut::RenameLayer),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation("r", "Rename Layer", AnnotationShortcut::RenameLayer).into_node(),
+    LeafShortcut::annotation(
         "m",
         "Convert Layer to Manual",
         AnnotationShortcut::ConvertToManual,
-    ),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation(
         "c",
         "New Count Layer",
         AnnotationShortcut::CreateLayer(AnnotationLayerKind::Counts),
-    ),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation(
         "t",
         "New Trace Layer",
         AnnotationShortcut::CreateLayer(AnnotationLayerKind::Traces),
-    ),
-    annotation_leaf("d", "Delete Layer", AnnotationShortcut::DeleteLayer),
+    )
+    .into_node(),
+    LeafShortcut::annotation("d", "Delete Layer", AnnotationShortcut::DeleteLayer).into_node(),
 ];
 
 const COUNT_SHORTCUTS: &[ShortcutNode] = &[
-    annotation_leaf(
+    LeafShortcut::annotation(
         "p",
         "Place Counts",
         AnnotationShortcut::SetMode(ManualAnnotationTool::PlaceCount),
-    ),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation(
         "d",
         "Delete Counts",
         AnnotationShortcut::SetMode(ManualAnnotationTool::DeleteCount),
-    ),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation(
         "l",
         "Lasso Delete Counts",
         AnnotationShortcut::SetMode(ManualAnnotationTool::LassoCounts),
-    ),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation(
         "x",
         "Delete Reviewed Count",
         AnnotationShortcut::DeleteReviewedCount,
-    ),
-    annotation_leaf("a", "Add Count Type", AnnotationShortcut::AddCountType),
+    )
+    .into_node(),
+    LeafShortcut::annotation("a", "Add Count Type", AnnotationShortcut::AddCountType).into_node(),
     numbered("Select Count Type", |index| {
         ShortcutCommand::Annotation(AnnotationShortcut::SelectCountTypeAt(index))
     }),
 ];
 
 const TRACE_SHORTCUTS: &[ShortcutNode] = &[
-    annotation_leaf(
+    LeafShortcut::annotation(
         "s",
         "Smart Trace",
         AnnotationShortcut::SetMode(ManualAnnotationTool::SmartTrace),
-    ),
-    annotation_leaf("c", "Commit Path", AnnotationShortcut::CommitPath),
-    annotation_leaf(
+    )
+    .into_node(),
+    LeafShortcut::annotation("c", "Commit Path", AnnotationShortcut::CommitPath).into_node(),
+    LeafShortcut::annotation(
         "z",
         "Delete Last Segment",
         AnnotationShortcut::DeleteLastDraftSegment,
-    ),
+    )
+    .into_node(),
 ];
 
 const VIEW_SHORTCUTS: &[ShortcutNode] = &[
-    view_leaf("f", "Fit Image to View", ViewShortcut::ZoomFit),
-    view_leaf("=", "Zoom In", ViewShortcut::ZoomIn),
-    view_leaf("-", "Zoom Out", ViewShortcut::ZoomOut),
-    hyperstack_leaf(
+    LeafShortcut::view("f", "Fit Image to View", ViewShortcut::ZoomFit).into_node(),
+    LeafShortcut::view("=", "Zoom In", ViewShortcut::ZoomIn).into_node(),
+    LeafShortcut::view("-", "Zoom Out", ViewShortcut::ZoomOut).into_node(),
+    LeafShortcut::hyperstack(
         "]",
         "Next Channel",
         HyperstackShortcut::StepView {
             dimension: Dimension::C,
             direction: ListDirection::Down,
         },
-    ),
-    hyperstack_leaf(
+    )
+    .into_node(),
+    LeafShortcut::hyperstack(
         "[",
         "Previous Channel",
         HyperstackShortcut::StepView {
             dimension: Dimension::C,
             direction: ListDirection::Up,
         },
-    ),
-    view_leaf("b", "Toggle Sidebar", ViewShortcut::ToggleSidebar),
-    view_leaf(
+    )
+    .into_node(),
+    LeafShortcut::view("b", "Toggle Sidebar", ViewShortcut::ToggleSidebar).into_node(),
+    LeafShortcut::view(
         "p",
         "Show Pipeline",
         ViewShortcut::ShowTab(SidebarTab::Pipeline),
-    ),
-    view_leaf(
+    )
+    .into_node(),
+    LeafShortcut::view(
         "a",
         "Show Annotations",
         ViewShortcut::ShowTab(SidebarTab::Annotations),
-    ),
+    )
+    .into_node(),
 ];
 
 const LEADER_SHORTCUTS: &[ShortcutNode] = &[
@@ -503,23 +515,19 @@ const SHORTCUT_TREE: &[ShortcutNode] = &[
     )
     .hide_from_palette()
     .into_node(),
-    view_leaf("cmd-o", "Load Images", ViewShortcut::OpenFile),
-    view_leaf("cmd-s", "Save Image", ViewShortcut::SaveImage),
-    LeafShortcut::new(
+    LeafShortcut::view("cmd-o", "Load Images", ViewShortcut::OpenFile).into_node(),
+    LeafShortcut::view("cmd-s", "Save Image", ViewShortcut::SaveImage).into_node(),
+    LeafShortcut::annotation(
         "left",
         "Previous Count",
-        ShortcutTarget::Command(ShortcutCommand::Annotation(
-            AnnotationShortcut::NavigateCounts { forward: false },
-        )),
+        AnnotationShortcut::NavigateCounts { forward: false },
     )
     .with_context(REVIEW_CONTEXT)
     .into_node(),
-    LeafShortcut::new(
+    LeafShortcut::annotation(
         "right",
         "Next Count",
-        ShortcutTarget::Command(ShortcutCommand::Annotation(
-            AnnotationShortcut::NavigateCounts { forward: true },
-        )),
+        AnnotationShortcut::NavigateCounts { forward: true },
     )
     .with_context(REVIEW_CONTEXT)
     .into_node(),
