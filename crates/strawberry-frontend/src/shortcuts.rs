@@ -1,4 +1,4 @@
-use std::{collections::HashMap, ops::RangeInclusive, rc::Rc, sync::OnceLock};
+use std::{collections::HashMap, ops::RangeInclusive, rc::Rc, sync::LazyLock};
 
 use gpui::{
     Action, App, DummyKeyboardMapper, KeyBinding, KeyBindingContextPredicate, Keystroke,
@@ -502,8 +502,6 @@ const LEADER_SHORTCUTS: &[ShortcutNode] = &[
     group("v", "View", VIEW_SHORTCUTS),
 ];
 
-/// Every application shortcut, organized by prefix group. No expanded sequence may be a prefix
-/// of another, so a typed prefix waits for its next key instead of timing out.
 const SHORTCUT_TREE: &[ShortcutNode] = &[
     LeafShortcut::new("cmd-q", "Quit", ShortcutTarget::Quit)
         .with_context(None)
@@ -534,7 +532,7 @@ const SHORTCUT_TREE: &[ShortcutNode] = &[
     group("cmd-k", "Shortcuts", LEADER_SHORTCUTS),
 ];
 
-static SHORTCUT_INDEX: OnceLock<ShortcutIndex> = OnceLock::new();
+static SHORTCUT_INDEX: LazyLock<ShortcutIndex> = LazyLock::new(build_shortcut_index);
 
 /// Split a key sequence into keystrokes normalized the way GPUI reports typed keys.
 fn split_key_sequence(keys: &str) -> Vec<String> {
@@ -651,17 +649,15 @@ fn build_next_keys(children: &[ShortcutNode]) -> Vec<NextKey> {
     next
 }
 
-/// Return the lazily initialized shortcut index.
-fn get_shortcut_index() -> &'static ShortcutIndex {
-    SHORTCUT_INDEX.get_or_init(|| {
-        let mut index = ShortcutIndex {
-            keys_by_target: HashMap::new(),
-            palette_entries: Vec::new(),
-            pending_groups: HashMap::new(),
-        };
-        collect_index_nodes(SHORTCUT_TREE, &[], "", &mut index);
-        index
-    })
+/// Build the precomputed lookup tables from `SHORTCUT_TREE`.
+fn build_shortcut_index() -> ShortcutIndex {
+    let mut index = ShortcutIndex {
+        keys_by_target: HashMap::new(),
+        palette_entries: Vec::new(),
+        pending_groups: HashMap::new(),
+    };
+    collect_index_nodes(SHORTCUT_TREE, &[], "", &mut index);
+    index
 }
 
 /// Parse one shortcut's binding and record its normalized sequence for prefix validation.
@@ -728,7 +724,7 @@ fn collect_bindings(
 
 /// Bind every shortcut in the tree, checking in debug builds that sequences stay prefix-free.
 pub fn bind_shortcuts(cx: &mut App) {
-    let _ = get_shortcut_index();
+    let _ = LazyLock::force(&SHORTCUT_INDEX);
     let mut bindings = Vec::new();
     let mut sequences = Vec::new();
     collect_bindings(SHORTCUT_TREE, "", &mut bindings, &mut sequences);
@@ -747,10 +743,7 @@ pub fn bind_shortcuts(cx: &mut App) {
 /// Return the formatted key sequence bound to a shortcut target, for labels and tooltips.
 #[must_use]
 pub fn get_shortcut_keys(target: impl Into<ShortcutTarget>) -> Option<SharedString> {
-    get_shortcut_index()
-        .keys_by_target
-        .get(&target.into())
-        .cloned()
+    SHORTCUT_INDEX.keys_by_target.get(&target.into()).cloned()
 }
 
 /// Append a shortcut's formatted keys to a button label, e.g. `"Open  ⌘O"`.
@@ -771,12 +764,12 @@ pub fn format_tooltip_with_shortcut(label: &str, target: impl Into<ShortcutTarge
 /// Return every shortcut entry exposed in the command palette, in definition order.
 #[must_use]
 pub fn get_palette_shortcuts() -> &'static [PaletteShortcut] {
-    &get_shortcut_index().palette_entries
+    &SHORTCUT_INDEX.palette_entries
 }
 
 /// Return the overlay group for a pending keystroke prefix, if one matches.
 #[must_use]
 pub fn get_pending_group(pending: &[Keystroke]) -> Option<&'static PendingGroup> {
     let typed: Vec<String> = pending.iter().map(Keystroke::unparse).collect();
-    get_shortcut_index().pending_groups.get(&typed)
+    SHORTCUT_INDEX.pending_groups.get(&typed)
 }
