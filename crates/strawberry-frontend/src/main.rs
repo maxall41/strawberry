@@ -6,7 +6,6 @@ use crate::gui::{Button, ButtonVariant};
 use num_traits::ToPrimitive;
 
 use anyhow::Result;
-use commands::PalleteCommand;
 use gpui::{
     Animation, AnimationExt, App, AppContext, AssetSource, AsyncWindowContext, Bounds, Context,
     Entity, ExternalPaths, FocusHandle, Focusable, ImageSource, KeyBinding, KeyDownEvent,
@@ -26,7 +25,6 @@ use gui::generic_picker::{PickerPaste, SEARCH_PICKER_CONTEXT};
 use gui::hyperstack_bar::{HyperstackBar, ViewSelected};
 use gui::hyperstack_importer::{HyperstackImporter, ImporterClosed};
 use gui::icon::Icon;
-use gui::palette::{CommandPalette, PaletteDismissed};
 use gui::prompts::{
     ImportChoice, ask_export_scope, ask_image_arrangement, confirm_discard_annotations,
     confirm_input_change,
@@ -43,13 +41,12 @@ use image::{Frame, RgbaImage};
 use rfd::FileDialog;
 use rust_embed::RustEmbed;
 use shortcuts::{
-    AnnotationShortcut, AppShortcut, PipelineShortcut, Quit, ShortcutCommand, ShortcutTarget,
-    ToggleCommandPalette, ViewShortcut, format_label_with_shortcut,
+    AnnotationShortcut, AppShortcut, PipelineShortcut, Quit, ShortcutCommand, ViewShortcut,
+    format_label_with_shortcut,
 };
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 use std::{mem, panic, ptr};
@@ -70,7 +67,6 @@ use tokio::{
 #[prefix = "icons/"]
 struct Assets;
 
-mod commands;
 mod gui;
 mod shortcuts;
 mod tools;
@@ -185,9 +181,6 @@ struct PrimaryViewer {
     activity: Option<PipelineActivity>,
     activity_epoch: u64,
     busy_overlay: Entity<BusyOverlay>,
-    palette: Option<Entity<CommandPalette>>,
-    focus_before_palette: Option<FocusHandle>,
-    commands: Rc<[PalleteCommand]>,
     sidebar: Entity<ToolSidebar>,
     annotation_panel: Entity<AnnotationPanel>,
     importer: Option<Entity<HyperstackImporter>>,
@@ -265,8 +258,8 @@ impl PrimaryViewer {
         }
     }
 
-    /// Route a workspace shortcut to its owning component, closing the palette first and
-    /// ignoring shortcuts while the modal hyperstack importer is open.
+    /// Route a workspace shortcut to its owning component, ignoring shortcuts while the modal
+    /// hyperstack importer is open.
     fn handle_shortcut(
         &mut self,
         shortcut: &AppShortcut,
@@ -277,12 +270,11 @@ impl PrimaryViewer {
             cx.propagate();
             return;
         }
-        self.close_palette(window, cx);
-        match &shortcut.command {
-            ShortcutCommand::View(command) => self.handle_view_command(*command, window, cx),
+        match shortcut.command {
+            ShortcutCommand::View(command) => self.handle_view_command(command, window, cx),
             ShortcutCommand::Hyperstack(command) => {
                 self.hyperstack_bar
-                    .update(cx, |bar, cx| bar.handle_action(*command, cx));
+                    .update(cx, |bar, cx| bar.handle_action(command, cx));
             }
             ShortcutCommand::Pipeline(command) => {
                 self.sidebar
@@ -291,7 +283,7 @@ impl PrimaryViewer {
             ShortcutCommand::Annotation(command) => {
                 let handled = self
                     .annotation_panel
-                    .update(cx, |panel, cx| panel.handle_action(*command, window, cx));
+                    .update(cx, |panel, cx| panel.handle_action(command, window, cx));
                 if !handled {
                     cx.propagate();
                 }
@@ -594,14 +586,6 @@ impl PrimaryViewer {
                         AppShortcut::new(ViewShortcut::ZoomFit),
                     ))
                     .child(div().mx_2().h(px(16.)).w(px(1.)).bg(gui::theme::BORDER))
-                    .child(workspace_button(
-                        "commands",
-                        format_label_with_shortcut(
-                            "Commands",
-                            ShortcutTarget::ToggleCommandPalette,
-                        ),
-                        ToggleCommandPalette,
-                    ))
                     .child(workspace_button(
                         "toggle-properties",
                         if self.layout.sidebar_visible {
@@ -1208,8 +1192,7 @@ impl PrimaryViewer {
 
     /// Start panning while a WASD key is held on the canvas.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // Don't handle keys as panning when pallete is open.
-        if self.palette.is_some() || !self.focus_handle.is_focused(window) {
+        if !self.focus_handle.is_focused(window) {
             return;
         }
         if event.keystroke.modifiers.modified() || event.prefer_character_input {
@@ -1299,44 +1282,6 @@ impl PrimaryViewer {
         .detach();
         window.focus(&importer.focus_handle(cx), cx);
         self.importer = Some(importer);
-        cx.notify();
-    }
-
-    /// Open or close the command palette.
-    fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.importer.is_some() {
-            return;
-        }
-        if self.palette.is_some() {
-            self.close_palette(window, cx);
-            return;
-        }
-        self.pressed_keys.clear();
-
-        let commands = self.commands.clone();
-        let palette = cx.new(|cx| CommandPalette::new(commands, cx));
-        cx.subscribe_in(
-            &palette,
-            window,
-            |viewer, _palette, _: &PaletteDismissed, window, cx| viewer.close_palette(window, cx),
-        )
-        .detach();
-
-        self.focus_before_palette = window.focused(cx);
-        window.focus(&palette.read(cx).focus_handle(cx), cx);
-        self.palette = Some(palette);
-        cx.notify();
-    }
-
-    /// Close the command palette and return focus to where it was before opening.
-    fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.palette.take().is_none() {
-            return;
-        }
-        match self.focus_before_palette.take() {
-            Some(previous) => window.focus(&previous, cx),
-            None => self.focus_handle.focus(window, cx),
-        }
         cx.notify();
     }
 
@@ -1841,9 +1786,8 @@ impl Render for PrimaryViewer {
                         .child(self.render_workspace_sidebar(cx))
                     }),
             )
-            // Paint the importer, command palette, and pending shortcut guide over the workspace.
+            // Paint the importer and pending shortcut guide over the workspace.
             .when_some(self.importer.clone(), gpui::ParentElement::child)
-            .when_some(self.palette.clone(), gpui::ParentElement::child)
             .children(
                 window
                     .pending_input_keystrokes()
@@ -1930,11 +1874,7 @@ fn main() -> Result<()> {
             ]);
 
             cx.set_menus(vec![
-                Menu::new("Strawberry").items([
-                    MenuItem::action("Command Palette…", ToggleCommandPalette),
-                    MenuItem::separator(),
-                    MenuItem::action("Quit", Quit),
-                ]),
+                Menu::new("Strawberry").items([MenuItem::action("Quit", Quit)]),
                 Menu::new("File").items([
                     MenuItem::action("Load Images…", AppShortcut::new(ViewShortcut::OpenFile)),
                     MenuItem::action("Save Image…", AppShortcut::new(ViewShortcut::SaveImage)),
@@ -1990,7 +1930,7 @@ fn main() -> Result<()> {
                 let sidebar = cx.new(|cx| ToolSidebar::new(view_sender.clone(), window, cx));
                 let hyperstack_bar = cx.new(HyperstackBar::new);
                 let annotation_panel = cx.new(|cx| AnnotationPanel::new(view_sender.clone(), cx));
-                let commands = commands::install(cx, &sidebar, view_sender.clone());
+                tools::register_tools(cx, &sidebar, view_sender.clone());
                 let raw_primary_viewer = PrimaryViewer {
                     focus_handle: cx.focus_handle(),
                     zoom_level: 1.0,
@@ -2020,9 +1960,6 @@ fn main() -> Result<()> {
                     activity: None,
                     activity_epoch: 0,
                     busy_overlay: cx.new(|cx| BusyOverlay::new(false, cx)),
-                    palette: None,
-                    focus_before_palette: None,
-                    commands,
                     sidebar: sidebar.clone(),
                     annotation_panel: annotation_panel.clone(),
                     importer: None,
@@ -2101,17 +2038,6 @@ fn main() -> Result<()> {
                     return;
                 }
             };
-
-            cx.on_action(move |_: &ToggleCommandPalette, cx| {
-                cx.defer(move |cx| {
-                    if let Err(e) = main_window.update(cx, |viewer, window, cx| {
-                        window.activate_window();
-                        viewer.toggle_palette(window, cx);
-                    }) {
-                        eprintln!("Failed to toggle command palette: {e}");
-                    }
-                });
-            });
 
             let main_window_id = main_window.window_id();
             cx.on_window_closed(move |cx, window_id| {

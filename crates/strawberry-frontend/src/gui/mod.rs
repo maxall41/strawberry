@@ -10,7 +10,6 @@ pub mod generic_picker;
 pub mod hyperstack_bar;
 pub mod hyperstack_importer;
 pub mod icon;
-pub mod palette;
 pub mod polyline;
 pub mod prompts;
 pub mod shortcut_overlay;

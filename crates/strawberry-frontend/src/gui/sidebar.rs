@@ -33,7 +33,7 @@ pub struct ToolPanel {
     pub focus: FocusHandle,
 }
 
-/// This struct tracks tool registrations for both the command pallete and the sidebar.
+/// Tracks a tool kind and its optional panel factory for the sidebar.
 pub struct ToolRegistration {
     kind: BackendToolType,
     /// Builds the tool's own controls; `None` for tools whose card holds only the shared ones.
@@ -170,23 +170,22 @@ impl ToolSidebar {
     /// Execute a pipeline shortcut against the sidebar and its selected tool.
     pub fn handle_action(
         &mut self,
-        action: &PipelineShortcut,
+        action: PipelineShortcut,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         match action {
             PipelineShortcut::Save => Self::pipeline_file(true, window, cx),
             PipelineShortcut::Open => Self::pipeline_file(false, window, cx),
-            PipelineShortcut::AddTool(kind) => self.add_tool(kind, cx),
             PipelineShortcut::OpenAddMenu => self.open_add_menu(window, cx),
             PipelineShortcut::RemoveSelected => self.remove_selected_tool(window, cx),
             PipelineShortcut::SelectAdjacent(direction) => {
-                self.select_adjacent_tool(*direction, cx);
+                self.select_adjacent_tool(direction, cx);
             }
-            PipelineShortcut::SelectAt(index) => self.select_tool_at(*index, cx),
+            PipelineShortcut::SelectAt(index) => self.select_tool_at(index, cx),
             PipelineShortcut::ToggleEnabled => self.toggle_selected_tool_enabled(),
             PipelineShortcut::ToggleChannel(channel) => {
-                self.toggle_selected_tool_channel(*channel);
+                self.toggle_selected_tool_channel(channel);
             }
         }
     }

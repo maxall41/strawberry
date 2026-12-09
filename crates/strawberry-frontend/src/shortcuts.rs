@@ -4,11 +4,11 @@ use gpui::{
     Action, App, DummyKeyboardMapper, KeyBinding, KeyBindingContextPredicate, Keystroke,
     SharedString,
 };
-use strawberry_types::{AnnotationLayerKind, BackendToolType, Dimension, ManualAnnotationTool};
+use strawberry_types::{AnnotationLayerKind, Dimension, ManualAnnotationTool};
 
 use crate::gui::{actions::actions, tool_panel::ListDirection, workspace::SidebarTab};
 
-actions!([Quit, ToggleCommandPalette]);
+actions!([Quit]);
 
 /// Key context applied to text-entry widgets so bare navigation shortcuts stay inactive there.
 pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
@@ -16,7 +16,7 @@ pub const TEXT_INPUT_CONTEXT: &str = "TextInput";
 pub const HYPERSTACK_IMPORTER_CONTEXT: &str = "HyperstackImporter";
 
 /// A workspace-scoped shortcut dispatched through the active window.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, Action)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Action)]
 #[action(no_json)]
 pub struct AppShortcut {
     pub command: ShortcutCommand,
@@ -33,7 +33,7 @@ impl AppShortcut {
 }
 
 /// A command routed through the workspace root to its owning component.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutCommand {
     View(ViewShortcut),
     Hyperstack(HyperstackShortcut),
@@ -63,11 +63,10 @@ pub enum HyperstackShortcut {
 }
 
 /// Pipeline stack shortcuts handled by `ToolSidebar`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PipelineShortcut {
     Save,
     Open,
-    AddTool(BackendToolType),
     OpenAddMenu,
     RemoveSelected,
     SelectAdjacent(ListDirection),
@@ -125,21 +124,18 @@ impl From<AnnotationShortcut> for ShortcutCommand {
 }
 
 /// Any action target that can be bound in the shortcut tree and looked up for display.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ShortcutTarget {
     Quit,
-    ToggleCommandPalette,
     Command(ShortcutCommand),
 }
 
 impl ShortcutTarget {
     /// Convert this target into its boxed GPUI action.
-    #[must_use]
-    pub fn to_action(&self) -> Box<dyn Action> {
+    fn to_action(self) -> Box<dyn Action> {
         match self {
             Self::Quit => Box::new(Quit),
-            Self::ToggleCommandPalette => Box::new(ToggleCommandPalette),
-            Self::Command(command) => Box::new(AppShortcut::new(command.clone())),
+            Self::Command(command) => Box::new(AppShortcut::new(command)),
         }
     }
 }
@@ -191,17 +187,9 @@ pub struct PendingGroup {
     pub next: Vec<NextKey>,
 }
 
-/// Metadata for a shortcut exposed in the command palette.
-pub struct PaletteShortcut {
-    pub label: &'static str,
-    pub keys: SharedString,
-    pub target: ShortcutTarget,
-}
-
 /// Precomputed lookup tables derived once from `SHORTCUT_TREE`.
 struct ShortcutIndex {
     keys_by_target: HashMap<ShortcutTarget, SharedString>,
-    palette_entries: Vec<PaletteShortcut>,
     pending_groups: HashMap<Vec<String>, PendingGroup>,
 }
 
@@ -218,18 +206,16 @@ struct LeafShortcut {
     keys: &'static str,
     label: &'static str,
     target: ShortcutTarget,
-    in_palette: bool,
     context: Option<&'static str>,
 }
 
 impl LeafShortcut {
-    /// Create a leaf shortcut bound outside the hyperstack importer and shown in the palette.
+    /// Create a leaf shortcut bound outside the hyperstack importer.
     const fn new(keys: &'static str, label: &'static str, target: ShortcutTarget) -> Self {
         Self {
             keys,
             label,
             target,
-            in_palette: true,
             context: SHORTCUT_CONTEXT,
         }
     }
@@ -284,12 +270,6 @@ impl LeafShortcut {
         self
     }
 
-    /// Omit this leaf from the command palette.
-    const fn hide_from_palette(mut self) -> Self {
-        self.in_palette = false;
-        self
-    }
-
     /// Wrap this leaf as a node in the shortcut tree.
     const fn into_node(self) -> ShortcutNode {
         ShortcutNode::Leaf(self)
@@ -311,7 +291,7 @@ enum ShortcutNode {
     },
 }
 
-/// Describe a shortcut followed by a digit from 1 to 9; the palette cannot offer it.
+/// Describe a shortcut followed by a digit from 1 to 9.
 const fn numbered(label: &'static str, build: fn(usize) -> ShortcutCommand) -> ShortcutNode {
     ShortcutNode::Numbered {
         label,
@@ -506,13 +486,6 @@ const SHORTCUT_TREE: &[ShortcutNode] = &[
     LeafShortcut::new("cmd-q", "Quit", ShortcutTarget::Quit)
         .with_context(None)
         .into_node(),
-    LeafShortcut::new(
-        "cmd-p",
-        "Command Palette",
-        ShortcutTarget::ToggleCommandPalette,
-    )
-    .hide_from_palette()
-    .into_node(),
     LeafShortcut::view("cmd-o", "Load Images", ViewShortcut::OpenFile).into_node(),
     LeafShortcut::view("cmd-s", "Save Image", ViewShortcut::SaveImage).into_node(),
     LeafShortcut::annotation(
@@ -581,21 +554,12 @@ fn collect_index_nodes(
                 let leaf_display = format_key_sequence(leaf.keys);
                 let full_display: SharedString =
                     join_key_sequence(prefix_display, &leaf_display).into();
-                let previous = index
-                    .keys_by_target
-                    .insert(leaf.target.clone(), full_display.clone());
+                let previous = index.keys_by_target.insert(leaf.target, full_display);
                 debug_assert!(
                     previous.is_none(),
                     "duplicate shortcut target: {:?}",
                     leaf.target
                 );
-                if leaf.in_palette {
-                    index.palette_entries.push(PaletteShortcut {
-                        label: leaf.label,
-                        keys: full_display,
-                        target: leaf.target.clone(),
-                    });
-                }
             }
             ShortcutNode::Numbered { .. } => {}
             ShortcutNode::Group {
@@ -653,7 +617,6 @@ fn build_next_keys(children: &[ShortcutNode]) -> Vec<NextKey> {
 fn build_shortcut_index() -> ShortcutIndex {
     let mut index = ShortcutIndex {
         keys_by_target: HashMap::new(),
-        palette_entries: Vec::new(),
         pending_groups: HashMap::new(),
     };
     collect_index_nodes(SHORTCUT_TREE, &[], "", &mut index);
@@ -759,12 +722,6 @@ pub fn format_label_with_shortcut(label: &str, target: impl Into<ShortcutTarget>
 #[must_use]
 pub fn format_tooltip_with_shortcut(label: &str, target: impl Into<ShortcutTarget>) -> String {
     get_shortcut_keys(target).map_or_else(|| label.to_owned(), |keys| format!("{label} ({keys})"))
-}
-
-/// Return every shortcut entry exposed in the command palette, in definition order.
-#[must_use]
-pub fn get_palette_shortcuts() -> &'static [PaletteShortcut] {
-    &SHORTCUT_INDEX.palette_entries
 }
 
 /// Return the overlay group for a pending keystroke prefix, if one matches.
