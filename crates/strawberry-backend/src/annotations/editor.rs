@@ -438,7 +438,9 @@ fn edit_counts(
             let id = (1..=usize::MAX)
                 .find(|id| !counts.types.contains_key(id))
                 .context("Too many count types")?;
-            counts.types.insert(id, CountType::new(format!("Type {id}")));
+            counts
+                .types
+                .insert(id, CountType::new(format!("Type {id}")));
             Ok(CountEditOutcome::SelectedType(id))
         }
         AnnotationEdit::DeleteCountType(id) => {

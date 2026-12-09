@@ -23,8 +23,8 @@ use strawberry_types::{
     CanvasTarget, CommandResult, CommandSender, Coordinates, Dimension, ExportScope,
     FrontendMessage, ImageArrangement, ImageCollection, InputChangeConfirmation,
     ManualAnnotationTool, OutputFrame, PendingProcessing, PipelineCommand, PipelineData,
-    PipelineObjectMessage, PipelineProgress, ToolId, ToolInput, ToolState,
-    describe_lost_channels, overlay,
+    PipelineObjectMessage, PipelineProgress, ToolId, ToolInput, ToolState, describe_lost_channels,
+    overlay,
 };
 
 use annotations::{AnnotationContext, AnnotationEditor, ImagePoint};
@@ -463,10 +463,8 @@ impl Pipeline {
             PipelineCommand::AddTool { kind, reply } => {
                 self.handle_add_tool(&kind, reply).await;
             }
-            PipelineCommand::RemoveTool(id) => self.handle_guarded_mutation(
-                GuardedMutation::RemoveTool(id),
-                pending_processing_from,
-            ),
+            PipelineCommand::RemoveTool(id) => self
+                .handle_guarded_mutation(GuardedMutation::RemoveTool(id), pending_processing_from),
             PipelineCommand::MoveTool { id, before } => self.handle_guarded_mutation(
                 GuardedMutation::MoveTool { id, before },
                 pending_processing_from,
@@ -498,7 +496,9 @@ impl Pipeline {
                 let _ = reply.send(self.tool_manager.subscribe_pipeline_state());
             }
             PipelineCommand::SubscribeTool { id, reply } => self.handle_subscribe_tool(id, reply),
-            PipelineCommand::SavePipeline { path, reply } => self.handle_save_pipeline(&path, reply),
+            PipelineCommand::SavePipeline { path, reply } => {
+                self.handle_save_pipeline(&path, reply)
+            }
             PipelineCommand::LoadPipeline { path, cli, reply } => {
                 self.handle_load_pipeline(&path, cli, reply, pending_processing_from)
                     .await;
@@ -559,10 +559,7 @@ impl Pipeline {
         kind: &BackendToolType,
         reply: oneshot::Sender<Result<ToolId, String>>,
     ) {
-        let result = self
-            .tool_manager
-            .add_tool(kind, self.view.position())
-            .await;
+        let result = self.tool_manager.add_tool(kind, self.view.position()).await;
         match &result {
             Ok(id) => {
                 if let Some(tool) = self.tool_manager.tools.get_mut(id)
@@ -683,12 +680,13 @@ impl Pipeline {
                 self.tool_manager.remove_tool(id);
                 existed
             }
-            GuardedMutation::MoveTool { id, before } => {
-                self.tool_manager.move_tool(id, before).is_some_and(|index| {
+            GuardedMutation::MoveTool { id, before } => self
+                .tool_manager
+                .move_tool(id, before)
+                .is_some_and(|index| {
                     pending_processing_from.request_processing(index);
                     true
-                })
-            }
+                }),
             GuardedMutation::ToggleToolChannel { id, channel } => {
                 match self.tool_manager.toggle_channel(id, channel) {
                     Ok(Some(index)) => {
@@ -1092,12 +1090,8 @@ impl Pipeline {
             return;
         }
         let labeling_id = self.get_labeling_tool();
-        let labeling = labeling_id.and_then(|id| {
-            self.tool_manager
-                .tools
-                .get(&id)
-                .map(|tool| (id, tool))
-        });
+        let labeling =
+            labeling_id.and_then(|id| self.tool_manager.tools.get(&id).map(|tool| (id, tool)));
         let owner = match resolve_canvas_owner(
             &mut self.gesture_owner,
             labeling,

@@ -494,8 +494,11 @@ impl AutomaticSegmentationView {
                                         return;
                                     }
                                     cx.stop_propagation();
-                                    this.class_edit =
-                                        Some((id, false, InlineTextBuffer::new_selected(name.clone())));
+                                    this.class_edit = Some((
+                                        id,
+                                        false,
+                                        InlineTextBuffer::new_selected(name.clone()),
+                                    ));
                                     this.class_edit_focus.focus(window, cx);
                                     cx.notify();
                                 },
