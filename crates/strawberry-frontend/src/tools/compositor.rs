@@ -41,13 +41,7 @@ impl CompositorView {
     }
 
     /// Send a channel visibility change to the backend.
-    fn toggle_channel(
-        &self,
-        current_value: bool,
-        channel_index: usize,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
+    fn toggle_channel(&self, channel_index: usize, _window: &mut Window, _cx: &mut Context<Self>) {
         let Ok(channel_index) = u16::try_from(channel_index) else {
             eprintln!("Channel index exceeds the backend command range");
             return;
@@ -55,7 +49,7 @@ impl CompositorView {
         if let Err(e) = self
             .base
             .send_to_backend(PipelineObjectMessage::CompositorMessage(
-                CompositorMessage::ToggleVisibility(!current_value, channel_index),
+                CompositorMessage::ToggleVisibility(channel_index),
             ))
         {
             eprintln!("Failed to send toggle channel command: {e}");
@@ -76,7 +70,7 @@ impl CompositorView {
                   _event: &MouseDownEvent,
                   window: &mut Window,
                   cx: &mut Context<Self>| {
-                this.toggle_channel(is_enabled, index, window, cx);
+                this.toggle_channel(index, window, cx);
             },
         )
         .with_text("On".to_string(), "Off".to_string())

@@ -5,7 +5,9 @@ use gpui::{
 use strawberry_types::BackendToolType;
 
 use super::{
-    generic_picker::{GenericPicker, PickerAction, PickerPaste, picker_surface},
+    generic_picker::{
+        GenericPicker, PickerAction, PickerPaste, build_search_picker_context, picker_surface,
+    },
     theme,
 };
 
@@ -80,7 +82,7 @@ impl Render for ToolPicker {
 
         picker_surface()
             .id("tool-picker")
-            .key_context("ToolPicker SearchPicker")
+            .key_context(build_search_picker_context())
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &PickerPaste, _, cx| {
                 this.picker.paste(cx);

@@ -20,6 +20,7 @@ use super::{
     icon::Icon,
     theme,
 };
+use crate::shortcuts::HYPERSTACK_IMPORTER_CONTEXT;
 
 /// Long enough to wait out a burst of typing before rerunning the script.
 const RUN_DELAY: Duration = Duration::from_millis(250);
@@ -451,9 +452,13 @@ impl HyperstackImporter {
 }
 
 impl Focusable for HyperstackImporter {
-    /// Return the importer's focus handle, which receives Escape while the guided fields show.
-    fn focus_handle(&self, _cx: &App) -> FocusHandle {
-        self.focus_handle.clone()
+    /// Return the importer's active focus handle: the script editor when open, or the dialog.
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        if self.show_script {
+            self.editor.focus_handle(cx)
+        } else {
+            self.focus_handle.clone()
+        }
     }
 }
 
@@ -516,7 +521,7 @@ impl Render for HyperstackImporter {
             );
         let card = picker_surface()
             .id("hyperstack-importer-card")
-            .key_context("HyperstackImporter")
+            .key_context(HYPERSTACK_IMPORTER_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|_, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" {

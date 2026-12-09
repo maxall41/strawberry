@@ -6,11 +6,13 @@ use std::time::Duration;
 
 use gpui::{
     App, Context, CursorStyle, DragMoveEvent, ElementId, EventEmitter, FocusHandle, Focusable,
-    Keystroke, MouseDownEvent, Pixels, Point, SharedString, Window, div, prelude::*, px,
+    KeyDownEvent, Keystroke, MouseDownEvent, Pixels, Point, SharedString, Window, div, prelude::*,
+    px,
 };
 use tokio::time::Instant;
 
 use super::{icon::Icon, theme, tooltip::TooltipView};
+use crate::shortcuts::TEXT_INPUT_CONTEXT;
 
 #[derive(Clone)]
 pub struct ValueControlEvent {
@@ -214,16 +216,6 @@ impl ValueControl {
             cx.notify();
         })
         .detach();
-        cx.observe_keystrokes(|this, event, window, cx| {
-            if !this.focus_handle.is_focused(window) {
-                return;
-            }
-            if !this.last_focus {
-                this.begin_edit();
-            }
-            this.handle_keystroke(&event.keystroke, cx);
-        })
-        .detach();
         self.initialized = true;
     }
     /// Prepare the current value for selected text entry.
@@ -273,10 +265,10 @@ impl ValueControl {
         }
         true
     }
-    /// Apply numeric editing keys to the value field.
-    fn handle_keystroke(&mut self, event: &Keystroke, cx: &mut Context<Self>) {
+    /// Apply numeric editing keys to the value field, returning whether the key was handled.
+    fn handle_keystroke(&mut self, event: &Keystroke, cx: &mut Context<Self>) -> bool {
         if event.modifiers.modified() {
-            return;
+            return false;
         }
         match event.key.as_str() {
             "escape" => {
@@ -291,7 +283,7 @@ impl ValueControl {
             }
             "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "." => {
                 if matches!(self.kind, ValueKind::Integer(_)) && event.key == "." {
-                    return;
+                    return false;
                 }
                 if self.highlight {
                     self.text = String::new();
@@ -310,9 +302,10 @@ impl ValueControl {
                 self.input_error = None;
                 cx.notify();
             }
-            _ => return,
+            _ => return false,
         }
         self.highlight = false;
+        true
     }
 
     /// Build a button that increments or decrements the value.
@@ -413,7 +406,16 @@ impl Render for ValueControl {
                             .focus(|style| {
                                 style.border_color(if self.input_error.is_some() { theme::DANGER } else { theme::ACCENT })
                             })
+                            .key_context(TEXT_INPUT_CONTEXT)
                             .track_focus(&self.focus_handle(cx))
+                            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                                if !this.last_focus {
+                                    this.begin_edit();
+                                }
+                                if this.handle_keystroke(&event.keystroke, cx) {
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .text_sm()
                             .child(if focused || self.input_error.is_some() {
                                 div()

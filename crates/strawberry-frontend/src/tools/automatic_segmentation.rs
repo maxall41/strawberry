@@ -7,6 +7,7 @@ use crate::{
         theme,
         value_control::{ValueControl, ValueControlConfig, ValueControlEvent},
     },
+    shortcuts::TEXT_INPUT_CONTEXT,
     tools::{FrontendMessageHandler, spawn_message_processor},
 };
 use gpui::{
@@ -156,6 +157,7 @@ pub struct AutomaticSegmentationView {
     annotations_scroll: gpui::ScrollHandle,
     classes_scroll: gpui::ScrollHandle,
     class_edit: Option<(ClassId, bool, InlineTextBuffer)>,
+    class_edit_focus: FocusHandle,
     class_focus: tool_panel::ListFocus<ClassId>,
     stroke_focus: tool_panel::ListFocus<StrokeId>,
     output_class_focus: tool_panel::ListFocus<ClassId>,
@@ -198,6 +200,7 @@ impl AutomaticSegmentationView {
             annotations_scroll: gpui::ScrollHandle::new(),
             classes_scroll: gpui::ScrollHandle::new(),
             class_edit: None,
+            class_edit_focus: cx.focus_handle(),
             class_focus: tool_panel::ListFocus::new(),
             stroke_focus: tool_panel::ListFocus::new(),
             output_class_focus: tool_panel::ListFocus::new(),
@@ -291,7 +294,8 @@ impl AutomaticSegmentationView {
         let parts = draft.split_for_display();
         div()
             .id("class-editor")
-            .track_focus(&self.base.focus_handle)
+            .key_context(TEXT_INPUT_CONTEXT)
+            .track_focus(&self.class_edit_focus)
             .flex()
             .items_center()
             .flex_1()
@@ -325,24 +329,34 @@ impl AutomaticSegmentationView {
             .on_mouse_down(
                 gpui::MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
-                    this.base.focus_handle.focus(window, cx);
+                    this.class_edit_focus.focus(window, cx);
                     cx.stop_propagation();
                 }),
             )
-            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
-                let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-                let Some((_, _, draft)) = &mut this.class_edit else {
-                    return;
-                };
-                match draft.apply_keystroke(&event.keystroke, clipboard.as_deref()) {
-                    InlineKeyOutcome::Handled => {}
-                    InlineKeyOutcome::Submit => this.commit_class_edit(),
-                    InlineKeyOutcome::Cancel => this.class_edit = None,
-                    InlineKeyOutcome::Ignored => return,
-                }
-                cx.stop_propagation();
-                cx.notify();
-            }))
+            .on_key_down(
+                cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+                    let Some((_, _, draft)) = &mut this.class_edit else {
+                        return;
+                    };
+                    match draft.apply_keystroke(&event.keystroke, clipboard.as_deref()) {
+                        InlineKeyOutcome::Handled => {}
+                        InlineKeyOutcome::Submit => {
+                            this.commit_class_edit();
+                            if this.class_edit.is_none() {
+                                this.base.focus_handle.focus(window, cx);
+                            }
+                        }
+                        InlineKeyOutcome::Cancel => {
+                            this.class_edit = None;
+                            this.base.focus_handle.focus(window, cx);
+                        }
+                        InlineKeyOutcome::Ignored => return,
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                }),
+            )
     }
     #[expect(
         clippy::too_many_lines,
@@ -482,7 +496,7 @@ impl AutomaticSegmentationView {
                                     cx.stop_propagation();
                                     this.class_edit =
                                         Some((id, false, InlineTextBuffer::new_selected(name.clone())));
-                                    this.base.focus_handle.focus(window, cx);
+                                    this.class_edit_focus.focus(window, cx);
                                     cx.notify();
                                 },
                             )),
@@ -521,7 +535,7 @@ impl AutomaticSegmentationView {
                                     true,
                                     InlineTextBuffer::new_selected(format!("{:06X}", color.hex())),
                                 ));
-                                this.base.focus_handle.focus(window, cx);
+                                this.class_edit_focus.focus(window, cx);
                                 cx.notify();
                             })),
                     )

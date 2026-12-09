@@ -363,7 +363,7 @@ impl AnnotationLayerTarget {
 }
 
 /// The manual tool that currently receives canvas input.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub enum ManualAnnotationTool {
     PlaceCount,
     DeleteCount,

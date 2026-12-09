@@ -75,7 +75,7 @@ impl ToolBackend for Decomposer {
     fn handle_input(&mut self, message: ToolInput) -> anyhow::Result<()> {
         if let ToolInput::Message(PipelineObjectMessage::DecomposerMessage(message)) = message {
             match message {
-                DecomposerMessage::ToggleVisibility(value, channel_index) => {
+                DecomposerMessage::ToggleVisibility(channel_index) => {
                     let mut mutated = self.state.enabled_channels.clone();
                     let index = usize::from(channel_index);
 
@@ -92,7 +92,7 @@ impl ToolBackend for Decomposer {
                     }
 
                     if let Some(channel) = mutated.get_mut(index) {
-                        *channel = value;
+                        *channel = !*channel;
                     }
                     self.state.enabled_channels = mutated;
                 }

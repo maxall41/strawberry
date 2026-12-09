@@ -44,12 +44,12 @@ impl OutputFrame {
 
 #[derive(Debug, Clone)]
 pub enum CompositorMessage {
-    ToggleVisibility(bool, u16),
+    ToggleVisibility(u16),
 }
 
 #[derive(Debug, Clone)]
 pub enum DecomposerMessage {
-    ToggleVisibility(bool, u16),
+    ToggleVisibility(u16),
 }
 
 #[derive(Debug, Clone)]

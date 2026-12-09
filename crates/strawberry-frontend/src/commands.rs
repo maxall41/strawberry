@@ -1,10 +1,10 @@
-use crate::gui::actions::actions;
 use std::rc::Rc;
 
-use gpui::{Action, App, AppContext, Entity, Focusable, Render};
+use gpui::{Action, App, AppContext, Entity, Focusable, Render, SharedString};
 use strawberry_types::{BackendToolType, CommandSender, ToolFrontend, ToolId};
 
 use crate::gui::sidebar::{PanelFactory, ToolPanel, ToolRegistration, ToolSidebar};
+use crate::shortcuts::{AppShortcut, PipelineShortcut, get_palette_shortcuts};
 use crate::tools::FrontendMessageHandler;
 use crate::tools::automatic_segmentation::AutomaticSegmentationView;
 use crate::tools::compositor::CompositorView;
@@ -21,51 +21,20 @@ use crate::tools::threshold::ThresholdView;
 use crate::tools::watershed::WatershedView;
 use crate::tools::z_stack::ZStackView;
 
-actions!([
-    Quit,
-    ZoomIn,
-    ZoomOut,
-    ZoomFit,
-    ToggleSidebar,
-    OpenFile,
-    SaveImage,
-    ToggleCommandPalette,
-]);
-
-actions!([
-    AutomaticSegmentationSettings,
-    CompositorSettings,
-    ContrastSettings,
-    CounterSettings,
-    DifferenceOfGaussiansSettings,
-    GaussianBlurSettings,
-    GrayscaleSettings,
-    ThresholdSettings,
-    LocalMaximaSettings,
-    MorphologySettings,
-    ObjectSizeFilterSettings,
-    RollingBallSettings,
-    WatershedSettings,
-    ManagerSettings,
-    AnnotationSettings,
-    DecomposerSettings,
-    SobelSettings,
-    ZStackSettings,
-]);
-
-/// The right-aligned text on a palette row: e.g., "Tool" or keyboard shortcut
+/// The right-aligned text on a palette row: e.g., "Add tool" or a formatted keyboard shortcut.
 pub enum CommandHint {
-    /// A key equivalent, e.g. "⌘S".
-    Shortcut(&'static str),
-    /// A grouping label, e.g. "Tool".
+    /// A pre-formatted key sequence, e.g. `"⌘K P S"`.
+    Shortcut(SharedString),
+    /// A grouping label, e.g. `"Add tool"`.
     Category(&'static str),
 }
 
 impl CommandHint {
-    /// Set the text shown by the button.
-    pub const fn label(&self) -> &'static str {
+    /// Return the text shown at the end of the palette row.
+    pub fn label(&self) -> SharedString {
         match self {
-            Self::Shortcut(text) | Self::Category(text) => text,
+            Self::Shortcut(keys) => keys.clone(),
+            Self::Category(text) => SharedString::new_static(text),
         }
     }
 }
@@ -76,12 +45,11 @@ pub struct PalleteCommand {
     pub action: Box<dyn Action>,
 }
 
-/// Registers a tool kind with the sidebar, binds its add-tool action, and returns its palette
-/// command; `factory` builds the tool's controls, or is `None` for a tool without any.
-fn register_tool_kind<A: Action>(
+/// Registers a tool kind with the sidebar and returns its palette command; `factory` builds
+/// the tool's controls, or is `None` for a tool without any.
+fn register_tool_kind(
     cx: &mut App,
     sidebar: &Entity<ToolSidebar>,
-    action: A,
     kind: BackendToolType,
     factory: Option<PanelFactory>,
 ) -> PalleteCommand {
@@ -89,30 +57,24 @@ fn register_tool_kind<A: Action>(
     sidebar.update(cx, |sidebar, _| {
         sidebar.register(ToolRegistration::new(kind.clone(), factory));
     });
-    let sidebar = sidebar.downgrade();
-    cx.on_action(move |_: &A, cx| {
-        let _ = sidebar.update(cx, |sidebar, cx| sidebar.add_tool(&kind, cx));
-    });
 
     PalleteCommand {
         label,
         hint: CommandHint::Category("Add tool"),
-        action: Box::new(action),
+        action: Box::new(AppShortcut::new(PipelineShortcut::AddTool(kind))),
     }
 }
 
 /// Registers a tool kind whose lazily initialized view holds its controls.
-fn register_tool<T, A>(
+fn register_tool<T>(
     cx: &mut App,
     sidebar: &Entity<ToolSidebar>,
-    action: A,
     kind: BackendToolType,
     view_sender: CommandSender,
     constructor: impl Fn(ToolId, CommandSender, &App) -> T + 'static,
 ) -> PalleteCommand
 where
     T: ToolFrontend + FrontendMessageHandler + Render + Focusable + 'static,
-    A: Action,
 {
     let factory: PanelFactory = Rc::new(move |id, window, cx| {
         let mut tool = constructor(id, view_sender.clone(), cx);
@@ -129,13 +91,13 @@ where
             view: tool.into(),
         }
     });
-    register_tool_kind(cx, sidebar, action, kind, Some(factory))
+    register_tool_kind(cx, sidebar, kind, Some(factory))
 }
 
-/// Installs every action handler and returns the palette's command list.
+/// Register every tool kind on the sidebar and return the palette's command list.
 #[expect(
     clippy::too_many_lines,
-    reason = "Keep declarative GPUI layout and its event bindings together"
+    reason = "Keep the declarative tool registration table together"
 )]
 pub fn install(
     cx: &mut App,
@@ -146,7 +108,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            CompositorSettings,
             BackendToolType::Compositor,
             tx.clone(),
             CompositorView::new,
@@ -154,16 +115,14 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            ContrastSettings,
             BackendToolType::Contrast,
             tx.clone(),
             ContrastView::new,
         ),
-        register_tool_kind(cx, sidebar, CounterSettings, BackendToolType::Counter, None),
+        register_tool_kind(cx, sidebar, BackendToolType::Counter, None),
         register_tool(
             cx,
             sidebar,
-            GaussianBlurSettings,
             BackendToolType::GaussianBlur,
             tx.clone(),
             GaussianBlurView::new,
@@ -171,22 +130,14 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            DifferenceOfGaussiansSettings,
             BackendToolType::DifferenceOfGaussians,
             tx.clone(),
             DifferenceOfGaussiansView::new,
         ),
-        register_tool_kind(
-            cx,
-            sidebar,
-            GrayscaleSettings,
-            BackendToolType::Grayscale,
-            None,
-        ),
+        register_tool_kind(cx, sidebar, BackendToolType::Grayscale, None),
         register_tool(
             cx,
             sidebar,
-            ThresholdSettings,
             BackendToolType::Threshold,
             tx.clone(),
             ThresholdView::new,
@@ -194,7 +145,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            LocalMaximaSettings,
             BackendToolType::LocalMaxima,
             tx.clone(),
             LocalMaximaView::new,
@@ -202,7 +152,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            MorphologySettings,
             BackendToolType::Morphology,
             tx.clone(),
             MorphologyView::new,
@@ -210,7 +159,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            RollingBallSettings,
             BackendToolType::RollingBall,
             tx.clone(),
             RollingBallView::new,
@@ -218,7 +166,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            ObjectSizeFilterSettings,
             BackendToolType::ObjectSizeFilter,
             tx.clone(),
             ObjectSizeFilterView::new,
@@ -226,7 +173,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            AutomaticSegmentationSettings,
             BackendToolType::AutomaticSegmentation,
             tx.clone(),
             AutomaticSegmentationView::new,
@@ -234,7 +180,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            WatershedSettings,
             BackendToolType::Watershed,
             tx.clone(),
             WatershedView::new,
@@ -242,7 +187,6 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            DecomposerSettings,
             BackendToolType::Decomposer,
             tx.clone(),
             DecomposerView::new,
@@ -250,73 +194,22 @@ pub fn install(
         register_tool(
             cx,
             sidebar,
-            SobelSettings,
             BackendToolType::Sobel,
             tx.clone(),
             SobelView::new,
         ),
-        register_tool(
-            cx,
-            sidebar,
-            ZStackSettings,
-            BackendToolType::ZStack,
-            tx,
-            ZStackView::new,
-        ),
+        register_tool(cx, sidebar, BackendToolType::ZStack, tx, ZStackView::new),
     ];
 
-    let sidebar = sidebar.downgrade();
-    cx.on_action(move |_: &ManagerSettings, cx| {
-        let _ = sidebar.update(cx, ToolSidebar::reveal);
-    });
-
-    commands.extend([
-        PalleteCommand {
-            label: "Pipeline",
-            hint: CommandHint::Category("Workspace"),
-            action: Box::new(ManagerSettings),
-        },
-        PalleteCommand {
-            label: "Annotations",
-            hint: CommandHint::Category("Workspace"),
-            action: Box::new(AnnotationSettings),
-        },
-        PalleteCommand {
-            label: "Load Images…",
-            hint: CommandHint::Shortcut("⌘L"),
-            action: Box::new(OpenFile),
-        },
-        PalleteCommand {
-            label: "Save Image",
-            hint: CommandHint::Shortcut("⌘S"),
-            action: Box::new(SaveImage),
-        },
-        PalleteCommand {
-            label: "Zoom In",
-            hint: CommandHint::Shortcut("+"),
-            action: Box::new(ZoomIn),
-        },
-        PalleteCommand {
-            label: "Zoom Out",
-            hint: CommandHint::Shortcut("−"),
-            action: Box::new(ZoomOut),
-        },
-        PalleteCommand {
-            label: "Fit Image to View",
-            hint: CommandHint::Shortcut("F"),
-            action: Box::new(ZoomFit),
-        },
-        PalleteCommand {
-            label: "Toggle Properties Sidebar",
-            hint: CommandHint::Shortcut("⌘⌥B"),
-            action: Box::new(ToggleSidebar),
-        },
-        PalleteCommand {
-            label: "Quit",
-            hint: CommandHint::Shortcut("⌘Q"),
-            action: Box::new(Quit),
-        },
-    ]);
+    commands.extend(
+        get_palette_shortcuts()
+            .iter()
+            .map(|shortcut| PalleteCommand {
+                label: shortcut.label,
+                hint: CommandHint::Shortcut(shortcut.keys.clone()),
+                action: shortcut.target.to_action(),
+            }),
+    );
 
     commands.into()
 }

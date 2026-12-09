@@ -6,10 +6,7 @@ use crate::gui::{Button, ButtonVariant};
 use num_traits::ToPrimitive;
 
 use anyhow::Result;
-use commands::{
-    AnnotationSettings, OpenFile, PalleteCommand, Quit, SaveImage, ToggleCommandPalette,
-    ToggleSidebar, ZoomFit, ZoomIn, ZoomOut,
-};
+use commands::PalleteCommand;
 use gpui::{
     Animation, AnimationExt, App, AppContext, AssetSource, AsyncWindowContext, Bounds, Context,
     Entity, ExternalPaths, FocusHandle, Focusable, ImageSource, KeyBinding, KeyDownEvent,
@@ -18,16 +15,14 @@ use gpui::{
     TitlebarOptions, WeakEntity, Window, WindowBounds, WindowOptions, div, img, prelude::*, px,
     size,
 };
-use gui::annotations::{
-    AnnotationPanel, AnnotationPanelEvent, resolve_annotation_shortcut, send_annotation_command,
-};
+use gui::annotations::{AnnotationPanel, AnnotationPanelEvent, send_annotation_command};
 use gui::busy::{BusyOverlay, set_pipeline_busy};
 use gui::code_editor::{
     EditorCopy, EditorCut, EditorPaste, EditorRedo, EditorSelectAll, EditorUndo,
     KEY_CONTEXT as CODE_EDITOR_CONTEXT,
 };
 use gui::feedback::{FeedbackModal, render_toast_stack};
-use gui::generic_picker::PickerPaste;
+use gui::generic_picker::{PickerPaste, SEARCH_PICKER_CONTEXT};
 use gui::hyperstack_bar::{HyperstackBar, ViewSelected};
 use gui::hyperstack_importer::{HyperstackImporter, ImporterClosed};
 use gui::icon::Icon;
@@ -36,7 +31,8 @@ use gui::prompts::{
     ImportChoice, ask_export_scope, ask_image_arrangement, confirm_discard_annotations,
     confirm_input_change,
 };
-use gui::sidebar::{ToolSelected, ToolSidebar};
+use gui::shortcut_overlay::render_pending_shortcuts;
+use gui::sidebar::{SidebarReveal, ToolSidebar};
 use gui::theme;
 use gui::tool_panel;
 use gui::workspace::{
@@ -46,6 +42,10 @@ use gui::workspace::{
 use image::{Frame, RgbaImage};
 use rfd::FileDialog;
 use rust_embed::RustEmbed;
+use shortcuts::{
+    AnnotationShortcut, AppShortcut, PipelineShortcut, Quit, ShortcutCommand, ShortcutTarget,
+    ToggleCommandPalette, ViewShortcut, format_label_with_shortcut,
+};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -72,6 +72,7 @@ struct Assets;
 
 mod commands;
 mod gui;
+mod shortcuts;
 mod tools;
 
 const MOVEMENT_SPEED: f32 = 800.0;
@@ -233,7 +234,7 @@ impl PrimaryViewer {
     }
 
     /// Toggle sidebar visibility and update the image viewport.
-    fn toggle_sidebar(&mut self, _: &ToggleSidebar, window: &mut Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.layout.sidebar_visible = !self.layout.sidebar_visible;
         if !self.layout.sidebar_visible {
             self.annotation_panel.update(cx, AnnotationPanel::cancel_rename);
@@ -243,29 +244,91 @@ impl PrimaryViewer {
         cx.notify();
     }
 
-    /// Reveal the workspace sidebar switched to the Annotations tab.
-    fn handle_show_annotations(
+    /// Make the sidebar visible on `tab`, ending any layer rename when leaving Annotations.
+    fn reveal_sidebar_tab(&mut self, tab: SidebarTab, cx: &mut Context<Self>) {
+        if tab != SidebarTab::Annotations {
+            self.annotation_panel
+                .update(cx, AnnotationPanel::cancel_rename);
+        }
+        self.layout.sidebar_visible = true;
+        self.layout.sidebar_tab = tab;
+        self.pressed_keys.clear();
+        cx.notify();
+    }
+
+    /// Show the sidebar on `tab`, focusing the annotation panel when it opens.
+    fn show_sidebar_tab(&mut self, tab: SidebarTab, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_sidebar_tab(tab, cx);
+        if tab == SidebarTab::Annotations {
+            let focus = self.annotation_panel.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
+    /// Route a workspace shortcut to its owning component, closing the palette first and
+    /// ignoring shortcuts while the modal hyperstack importer is open.
+    fn handle_shortcut(
         &mut self,
-        _: &AnnotationSettings,
+        shortcut: &AppShortcut,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.layout.sidebar_visible = true;
-        self.layout.sidebar_tab = SidebarTab::Annotations;
-        self.pressed_keys.clear();
-        let panel_focus = self.annotation_panel.read(cx).focus_handle(cx);
-        if self.palette.is_some() {
-            self.focus_before_palette = Some(panel_focus);
-        } else {
-            window.focus(&panel_focus, cx);
+        if self.importer.is_some() {
+            cx.propagate();
+            return;
         }
-        cx.notify();
+        self.close_palette(window, cx);
+        match &shortcut.command {
+            ShortcutCommand::View(command) => self.handle_view_command(*command, window, cx),
+            ShortcutCommand::Hyperstack(command) => {
+                self.hyperstack_bar
+                    .update(cx, |bar, cx| bar.handle_action(*command, cx));
+            }
+            ShortcutCommand::Pipeline(command) => {
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.handle_action(command, window, cx));
+            }
+            ShortcutCommand::Annotation(command) => {
+                let handled = self
+                    .annotation_panel
+                    .update(cx, |panel, cx| panel.handle_action(*command, window, cx));
+                if !handled {
+                    cx.propagate();
+                }
+            }
+        }
+    }
+
+    /// Execute a viewer-owned workspace shortcut.
+    fn handle_view_command(
+        &mut self,
+        command: ViewShortcut,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match command {
+            ViewShortcut::OpenFile => Self::open_file_dialog(window, cx),
+            ViewShortcut::SaveImage => self.handle_save_image(window, cx),
+            ViewShortcut::ZoomIn => self.zoom_in(window, cx),
+            ViewShortcut::ZoomOut => self.zoom_out(window, cx),
+            ViewShortcut::ZoomFit => self.fit_image(window, cx),
+            ViewShortcut::ToggleSidebar => self.toggle_sidebar(window, cx),
+            ViewShortcut::ShowTab(tab) => self.show_sidebar_tab(tab, window, cx),
+        }
     }
 
     /// Send an annotation command tied to the displayed frame.
     fn send_annotation_command(&self, command: AnnotationCommand) {
         if let Some(target) = self.canvas_target {
             send_annotation_command(&self.command_sender, target, command);
+        }
+    }
+
+    /// Switch the canvas to a manual annotation tool, or to the pointer for `None`, unless
+    /// segmentation labeling owns the canvas.
+    fn set_annotation_mode(&self, mode: Option<ManualAnnotationTool>) {
+        if !self.segmentation_labeling {
+            self.send_annotation_command(AnnotationCommand::SetMode(mode));
         }
     }
 
@@ -288,7 +351,7 @@ impl PrimaryViewer {
                 self.segmentation_labeling || (mode.is_some() && self.canvas_target.is_none()),
             )
             .on_click(cx.listener(move |this, _, window, cx| {
-                this.send_annotation_command(AnnotationCommand::SetMode(mode));
+                this.set_annotation_mode(mode);
                 this.focus_handle.focus(window, cx);
             }))
     }
@@ -376,28 +439,18 @@ impl PrimaryViewer {
                     .px_2()
                     .border_b_1()
                     .border_color(theme::BORDER_MUTED)
-                    .child(tool_panel::segmented().children(tabs.map(|(value, id, label)| {
-                        Button::new(id)
-                            .variant(ButtonVariant::Ghost)
-                            .compact()
-                            .selected(tab == value)
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.layout.sidebar_tab != value
-                                    && value != SidebarTab::Annotations
-                                {
-                                    this.annotation_panel
-                                        .update(cx, AnnotationPanel::cancel_rename);
-                                }
-                                this.layout.sidebar_tab = value;
-                                this.pressed_keys.clear();
-                                if value == SidebarTab::Annotations {
-                                    let focus = this.annotation_panel.read(cx).focus_handle(cx);
-                                    window.focus(&focus, cx);
-                                }
-                                cx.notify();
-                            }))
-                    })))
+                    .child(
+                        tool_panel::segmented().children(tabs.map(|(value, id, label)| {
+                            Button::new(id)
+                                .variant(ButtonVariant::Ghost)
+                                .compact()
+                                .selected(tab == value)
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.show_sidebar_tab(value, window, cx);
+                                }))
+                        })),
+                    )
                     .child(self.render_sidebar_header_actions(tab, cx)),
             )
             .child(div().flex_1().min_h_0().overflow_hidden().child(match tab {
@@ -470,7 +523,7 @@ impl PrimaryViewer {
     }
 
     /// Fit the image within the current canvas.
-    fn fit_image(&mut self, _: &ZoomFit, window: &mut Window, cx: &mut Context<Self>) {
+    fn fit_image(&mut self, window: &Window, cx: &mut Context<Self>) {
         let viewport = self.canvas_size(window);
         let width = f32::from(Pixels::from(self.original_width));
         let height = f32::from(Pixels::from(self.original_height));
@@ -499,8 +552,16 @@ impl PrimaryViewer {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(workspace_button("open-images", "Open", OpenFile))
-                    .child(workspace_button("save-image", "Export", SaveImage)),
+                    .child(workspace_button(
+                        "open-images",
+                        "Open",
+                        AppShortcut::new(ViewShortcut::OpenFile),
+                    ))
+                    .child(workspace_button(
+                        "save-image",
+                        "Export",
+                        AppShortcut::new(ViewShortcut::SaveImage),
+                    )),
             )
             .child(
                 div()
@@ -511,7 +572,7 @@ impl PrimaryViewer {
                         "zoom-out",
                         Icon::minus(),
                         "Zoom out",
-                        ZoomOut,
+                        AppShortcut::new(ViewShortcut::ZoomOut),
                     ))
                     .child(
                         div()
@@ -525,13 +586,20 @@ impl PrimaryViewer {
                         "zoom-in",
                         Icon::plus(),
                         "Zoom in",
-                        ZoomIn,
+                        AppShortcut::new(ViewShortcut::ZoomIn),
                     ))
-                    .child(workspace_button("zoom-fit", "Fit", ZoomFit))
+                    .child(workspace_button(
+                        "zoom-fit",
+                        "Fit",
+                        AppShortcut::new(ViewShortcut::ZoomFit),
+                    ))
                     .child(div().mx_2().h(px(16.)).w(px(1.)).bg(gui::theme::BORDER))
                     .child(workspace_button(
                         "commands",
-                        "Commands  ⌘P",
+                        format_label_with_shortcut(
+                            "Commands",
+                            ShortcutTarget::ToggleCommandPalette,
+                        ),
                         ToggleCommandPalette,
                     ))
                     .child(workspace_button(
@@ -541,7 +609,7 @@ impl PrimaryViewer {
                         } else {
                             "Show inspector"
                         },
-                        ToggleSidebar,
+                        AppShortcut::new(ViewShortcut::ToggleSidebar),
                     )),
             )
     }
@@ -759,7 +827,13 @@ impl PrimaryViewer {
         self.annotations = frame.annotations;
         self.segmentation_labeling = frame.segmentation_labeling;
         self.annotation_panel.update(cx, |panel, cx| {
-            panel.show(target, self.annotations.clone(), frame.is_current, cx);
+            panel.show(
+                target,
+                self.annotations.clone(),
+                frame.is_current,
+                self.segmentation_labeling,
+                cx,
+            );
         });
         if ptr::eq(self.displayed_frame.as_ptr(), Arc::as_ptr(&frame.image)) {
             cx.notify();
@@ -950,7 +1024,7 @@ impl PrimaryViewer {
 
     /// Ask which images to export when several are loaded, then prompt for an output path
     /// and request the processed output be saved.
-    fn handle_save_image(&mut self, _: &SaveImage, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_save_image(&self, window: &Window, cx: &Context<Self>) {
         let sender_p = self.command_sender.clone();
         let shape = self.shape;
 
@@ -1069,16 +1143,6 @@ impl PrimaryViewer {
         cx.notify();
     }
 
-    /// Handle the action that increases image magnification.
-    fn handle_zoom_in(&mut self, _: &ZoomIn, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_in(window, cx);
-    }
-
-    /// Handle the action that decreases image magnification.
-    fn handle_zoom_out(&mut self, _: &ZoomOut, window: &mut Window, cx: &mut Context<Self>) {
-        self.zoom_out(window, cx);
-    }
-
     /// Move the image according to held navigation keys and elapsed time.
     fn apply_held_pan(&mut self, dt: f32, cx: &mut Context<Self>) {
         let mut dx: f32 = 0.0;
@@ -1142,26 +1206,16 @@ impl PrimaryViewer {
         .detach();
     }
 
-    /// Handle keyboard shortcuts and navigation key presses.
+    /// Start panning while a WASD key is held on the canvas.
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // Don't handle keys as panning when pallete is open.
         if self.palette.is_some() || !self.focus_handle.is_focused(window) {
             return;
         }
-        if let Some(command) = resolve_annotation_shortcut(&self.annotations, event) {
-            self.send_annotation_command(command);
-            cx.stop_propagation();
-            return;
-        }
-        if event.keystroke.modifiers.modified() {
+        if event.keystroke.modifiers.modified() || event.prefer_character_input {
             return;
         }
         let key = &event.keystroke.key;
-        if key == "escape" && self.annotations.mode.is_some() {
-            self.send_annotation_command(AnnotationCommand::SetMode(None));
-            cx.stop_propagation();
-            return;
-        }
         if matches!(key.as_str(), "w" | "a" | "s" | "d") {
             self.pressed_keys.insert(key.clone());
             self.start_pan_loop(window, cx);
@@ -1250,6 +1304,9 @@ impl PrimaryViewer {
 
     /// Open or close the command palette.
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.importer.is_some() {
+            return;
+        }
         if self.palette.is_some() {
             self.close_palette(window, cx);
             return;
@@ -1271,9 +1328,11 @@ impl PrimaryViewer {
         cx.notify();
     }
 
-    /// Close the command palette and return focus to where it was, such as the importer.
+    /// Close the command palette and return focus to where it was before opening.
     fn close_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
+        if self.palette.take().is_none() {
+            return;
+        }
         match self.focus_before_palette.take() {
             Some(previous) => window.focus(&previous, cx),
             None => self.focus_handle.focus(window, cx),
@@ -1564,7 +1623,6 @@ impl Render for PrimaryViewer {
         let canvas = div()
             .id("image-canvas")
             .relative()
-            .key_context("PrimaryViewer")
             .track_focus(&self.focus_handle(cx))
             .flex_1()
             .min_w_0()
@@ -1625,7 +1683,11 @@ impl Render for PrimaryViewer {
                         .gap_3()
                         .text_color(gui::theme::TEXT_MUTED)
                         .child(div().text_sm().child("Drop images here to get started"))
-                        .child(workspace_button("empty-open", "Open  ⌘L", OpenFile)),
+                        .child(workspace_button(
+                            "empty-open",
+                            format_label_with_shortcut("Open", ViewShortcut::OpenFile),
+                            AppShortcut::new(ViewShortcut::OpenFile),
+                        )),
                 )
             })
             .child(render_toast_stack(&self.toasts, cx))
@@ -1689,6 +1751,8 @@ impl Render for PrimaryViewer {
 
         div()
             .id("workspace")
+            // Gives `!Context` binding predicates a context to test wherever focus is.
+            .key_context("Workspace")
             .relative()
             .size_full()
             .flex()
@@ -1696,15 +1760,18 @@ impl Render for PrimaryViewer {
             .overflow_hidden()
             .bg(gui::theme::WINDOW_BG)
             .text_color(gui::theme::TEXT)
-            .on_action(cx.listener(|_, _: &OpenFile, window, cx| {
-                Self::open_file_dialog(window, cx);
+            // Bubble phase, so pickers, rename fields and the importer handle Escape first.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && !event.keystroke.modifiers.modified()
+                    && this.importer.is_none()
+                    && this.annotations.mode.is_some()
+                {
+                    this.set_annotation_mode(None);
+                    cx.stop_propagation();
+                }
             }))
-            .on_action(cx.listener(Self::handle_save_image))
-            .on_action(cx.listener(Self::handle_zoom_in))
-            .on_action(cx.listener(Self::handle_zoom_out))
-            .on_action(cx.listener(Self::fit_image))
-            .on_action(cx.listener(Self::toggle_sidebar))
-            .on_action(cx.listener(Self::handle_show_annotations))
+            .on_action(cx.listener(Self::handle_shortcut))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if this.layout.resizing_sidebar {
                     if event.dragging() {
@@ -1774,16 +1841,21 @@ impl Render for PrimaryViewer {
                         .child(self.render_workspace_sidebar(cx))
                     }),
             )
-            // Paint the importer and command palette over the complete workspace.
+            // Paint the importer, command palette, and pending shortcut guide over the workspace.
             .when_some(self.importer.clone(), gpui::ParentElement::child)
             .when_some(self.palette.clone(), gpui::ParentElement::child)
+            .children(
+                window
+                    .pending_input_keystrokes()
+                    .and_then(render_pending_shortcuts),
+            )
     }
 }
 
 /// Build a labeled toolbar button that dispatches an application action.
 fn workspace_button(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     action: impl gpui::Action,
 ) -> impl IntoElement {
     Button::new(id)
@@ -1845,22 +1917,16 @@ fn main() -> Result<()> {
         .run(move |cx: &mut App| {
             cx.on_action(|_: &Quit, cx| cx.quit());
 
+            shortcuts::bind_shortcuts(cx);
+            // Editing keys local to text widgets, which the shortcut table does not cover.
             cx.bind_keys([
-                KeyBinding::new("cmd-q", Quit, None),
-                KeyBinding::new("cmd-l", OpenFile, None),
-                KeyBinding::new("cmd-s", SaveImage, None),
-                KeyBinding::new("cmd-alt-b", ToggleSidebar, None),
-                KeyBinding::new("f", ZoomFit, Some("PrimaryViewer")),
-                KeyBinding::new("secondary-p", ToggleCommandPalette, None),
-                KeyBinding::new("secondary-v", PickerPaste, Some("SearchPicker")),
-                KeyBinding::new("secondary-a", EditorSelectAll, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-c", EditorCopy, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-x", EditorCut, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-v", EditorPaste, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-z", EditorUndo, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("secondary-shift-z", EditorRedo, Some(CODE_EDITOR_CONTEXT)),
-                KeyBinding::new("+", ZoomIn, Some("PrimaryViewer && !CommandPalette")),
-                KeyBinding::new("-", ZoomOut, Some("PrimaryViewer && !CommandPalette")),
+                KeyBinding::new("cmd-v", PickerPaste, Some(SEARCH_PICKER_CONTEXT)),
+                KeyBinding::new("cmd-a", EditorSelectAll, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-c", EditorCopy, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-x", EditorCut, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-v", EditorPaste, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-z", EditorUndo, Some(CODE_EDITOR_CONTEXT)),
+                KeyBinding::new("cmd-shift-z", EditorRedo, Some(CODE_EDITOR_CONTEXT)),
             ]);
 
             cx.set_menus(vec![
@@ -1870,8 +1936,20 @@ fn main() -> Result<()> {
                     MenuItem::action("Quit", Quit),
                 ]),
                 Menu::new("File").items([
-                    MenuItem::action("Load Images...", OpenFile),
-                    MenuItem::action("Save Image", SaveImage),
+                    MenuItem::action("Load Images…", AppShortcut::new(ViewShortcut::OpenFile)),
+                    MenuItem::action("Save Image…", AppShortcut::new(ViewShortcut::SaveImage)),
+                    MenuItem::separator(),
+                    MenuItem::action("Open Pipeline…", AppShortcut::new(PipelineShortcut::Open)),
+                    MenuItem::action("Save Pipeline…", AppShortcut::new(PipelineShortcut::Save)),
+                    MenuItem::separator(),
+                    MenuItem::action(
+                        "Load Annotations…",
+                        AppShortcut::new(AnnotationShortcut::Load),
+                    ),
+                    MenuItem::action(
+                        "Save Annotations…",
+                        AppShortcut::new(AnnotationShortcut::Save),
+                    ),
                 ]),
             ]);
 
@@ -1956,23 +2034,36 @@ fn main() -> Result<()> {
                 let viewer = cx.new(|cx| {
                     cx.subscribe(
                         &annotation_panel,
-                        |_, _, _: &AnnotationPanelEvent, cx| cx.notify(),
+                        |viewer: &mut PrimaryViewer, _, event: &AnnotationPanelEvent, cx| {
+                            match event {
+                                AnnotationPanelEvent::DialogStateChanged => cx.notify(),
+                                AnnotationPanelEvent::Reveal => {
+                                    viewer.reveal_sidebar_tab(SidebarTab::Annotations, cx);
+                                }
+                            }
+                        },
                     )
                     .detach();
                     cx.subscribe(
                         &sidebar,
-                        |viewer: &mut PrimaryViewer, _, _: &ToolSelected, cx| {
-                            viewer.layout.sidebar_visible = true;
-                            if viewer.layout.sidebar_tab != SidebarTab::Pipeline {
-                                viewer
-                                    .annotation_panel
-                                    .update(cx, AnnotationPanel::cancel_rename);
-                            }
-                            viewer.layout.sidebar_tab = SidebarTab::Pipeline;
-                            viewer.pressed_keys.clear();
-                            cx.notify();
+                        |viewer: &mut PrimaryViewer, _, _: &SidebarReveal, cx| {
+                            viewer.reveal_sidebar_tab(SidebarTab::Pipeline, cx);
                         },
                     )
+                    .detach();
+                    cx.observe_pending_input(window, |_, _, cx| cx.notify())
+                        .detach();
+                    cx.on_focus_lost(window, |viewer, window, cx| {
+                        if let Some(importer) = &viewer.importer {
+                            importer.focus_handle(cx).focus(window, cx);
+                        } else {
+                            viewer.focus_handle.focus(window, cx);
+                        }
+                    })
+                    .detach();
+                    cx.on_blur(&raw_primary_viewer.focus_handle, window, |viewer, _, _| {
+                        viewer.pressed_keys.clear();
+                    })
                     .detach();
                     cx.subscribe(
                         &hyperstack_bar,
@@ -1996,12 +2087,6 @@ fn main() -> Result<()> {
                     raw_primary_viewer.process_messages(window, cx);
                     raw_primary_viewer
                 });
-
-                // Bind keys locally to the viewer
-                cx.bind_keys([
-                    KeyBinding::new("=", ZoomIn, Some("PrimaryViewer && !CommandPalette")),
-                    KeyBinding::new("-", ZoomOut, Some("PrimaryViewer && !CommandPalette")),
-                ]);
 
                 // Focus the viewer so it can receive key events
                 window.focus(&viewer.read(cx).focus_handle(cx), cx);

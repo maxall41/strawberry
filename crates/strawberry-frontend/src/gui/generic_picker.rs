@@ -1,7 +1,7 @@
 use std::{ops::Range, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, App, Context, Div, ElementId, FontWeight, HighlightStyle,
+    Animation, AnimationExt, App, Context, Div, ElementId, FontWeight, HighlightStyle, KeyContext,
     KeyDownEvent, Pixels, ScrollStrategy, Stateful, StyledText, UniformListScrollHandle, Window,
     div, prelude::*, px, transparent_black, uniform_list,
 };
@@ -12,8 +12,20 @@ use super::{
     theme,
     tool_panel::{ListDirection, next_list_index},
 };
+use crate::shortcuts::TEXT_INPUT_CONTEXT;
 
 super::actions::actions!([PickerPaste]);
+
+/// Key context applied to search pickers so paste bindings apply to their filter input.
+pub const SEARCH_PICKER_CONTEXT: &str = "SearchPicker";
+
+/// Build the key context shared by search pickers, combining picker paste with text input.
+pub fn build_search_picker_context() -> KeyContext {
+    let mut context = KeyContext::default();
+    context.add(SEARCH_PICKER_CONTEXT);
+    context.add(TEXT_INPUT_CONTEXT);
+    context
+}
 
 const ROW_HEIGHT: f32 = 36.0;
 const MAX_VISIBLE_ROWS: usize = 8;
