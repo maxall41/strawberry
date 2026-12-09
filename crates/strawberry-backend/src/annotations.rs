@@ -82,7 +82,7 @@ struct ManualLayer {
 struct CountReview {
     layer: AnnotationLayerTarget,
     position: Position,
-    type_id: u16,
+    type_id: usize,
     index: usize,
 }
 
@@ -95,7 +95,7 @@ struct TraceAnchor {
 struct Lasso {
     target: CanvasTarget,
     layer: ManualLayerId,
-    type_id: u16,
+    type_id: usize,
     points: Vec<(u64, u64)>,
 }
 
@@ -122,7 +122,7 @@ pub struct AnnotationEditor {
     hidden_generated: HashSet<AnnotationLayerId>,
     selection: HashMap<AnnotationGrid, AnnotationLayerKey>,
     last_targets: HashMap<(AnnotationGrid, AnnotationLayerKind), ManualLayerId>,
-    selected_types: HashMap<AnnotationLayerKey, u16>,
+    selected_types: HashMap<AnnotationLayerKey, usize>,
     mode: Option<ManualAnnotationTool>,
     active_input: Option<ActiveInput>,
     review: Option<CountReview>,

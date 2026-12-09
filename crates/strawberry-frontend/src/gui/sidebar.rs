@@ -269,24 +269,20 @@ impl ToolSidebar {
         };
         match tool.kind {
             BackendToolType::Compositor => {
-                if let Ok(channel) = u16::try_from(channel) {
-                    let _ = self.sender.send(PipelineCommand::ToolMessage {
-                        id: tool.id,
-                        message: PipelineObjectMessage::CompositorMessage(
-                            CompositorMessage::ToggleVisibility(channel),
-                        ),
-                    });
-                }
+                let _ = self.sender.send(PipelineCommand::ToolMessage {
+                    id: tool.id,
+                    message: PipelineObjectMessage::CompositorMessage(
+                        CompositorMessage::ToggleVisibility(channel),
+                    ),
+                });
             }
             BackendToolType::Decomposer => {
-                if let Ok(channel) = u16::try_from(channel) {
-                    let _ = self.sender.send(PipelineCommand::ToolMessage {
-                        id: tool.id,
-                        message: PipelineObjectMessage::DecomposerMessage(
-                            DecomposerMessage::ToggleVisibility(channel),
-                        ),
-                    });
-                }
+                let _ = self.sender.send(PipelineCommand::ToolMessage {
+                    id: tool.id,
+                    message: PipelineObjectMessage::DecomposerMessage(
+                        DecomposerMessage::ToggleVisibility(channel),
+                    ),
+                });
             }
             _ => {
                 let channel_count = tool

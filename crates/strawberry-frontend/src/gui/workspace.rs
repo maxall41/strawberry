@@ -1,4 +1,5 @@
 use gpui::{Pixels, Point, Size, point, px, size};
+use num_traits::ToPrimitive;
 
 pub const TOOLBAR_HEIGHT: f32 = 44.0;
 pub const CANVAS_TOOLBAR_WIDTH: f32 = 44.0;
@@ -13,7 +14,7 @@ pub fn status_bar_height(rows: usize) -> f32 {
     if rows == 0 {
         return 0.0;
     }
-    let rows = u16::try_from(rows).map_or(f32::MAX, f32::from);
+    let rows = rows.to_f32().unwrap_or(f32::MAX);
     rows.mul_add(STATUS_BAR_ROW_HEIGHT, 2.0 * STATUS_BAR_PADDING)
 }
 

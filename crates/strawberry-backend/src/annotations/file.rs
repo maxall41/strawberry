@@ -56,13 +56,13 @@ impl LayerPayload {
 
 #[derive(Serialize, Deserialize)]
 struct CountTypeEntry {
-    id: u16,
+    id: usize,
     name: String,
 }
 
 #[derive(Serialize, Deserialize)]
 struct CountGroup {
-    type_id: u16,
+    type_id: usize,
     markers: Vec<CountData>,
 }
 
@@ -270,7 +270,7 @@ fn read_count_positions(
             "Duplicate count type {id}"
         );
     }
-    let mut counts = PerPosition::<HashMap<u16, Vec<CountData>>>::default();
+    let mut counts = PerPosition::<HashMap<usize, Vec<CountData>>>::default();
     let mut seen = HashSet::new();
     for entry in positions {
         let position = entry.validate(&mut seen, images)?;

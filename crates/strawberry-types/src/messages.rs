@@ -44,12 +44,12 @@ impl OutputFrame {
 
 #[derive(Debug, Clone)]
 pub enum CompositorMessage {
-    ToggleVisibility(u16),
+    ToggleVisibility(usize),
 }
 
 #[derive(Debug, Clone)]
 pub enum DecomposerMessage {
-    ToggleVisibility(u16),
+    ToggleVisibility(usize),
 }
 
 #[derive(Debug, Clone)]
@@ -158,12 +158,12 @@ pub enum DraftResolution {
 #[derive(Clone, Debug)]
 pub enum AnnotationEdit {
     AddCountType,
-    DeleteCountType(u16),
-    ToggleCountTypeVisibility(u16),
-    SelectCountType(u16),
-    ReviewCount { type_id: u16, index: usize },
+    DeleteCountType(usize),
+    ToggleCountTypeVisibility(usize),
+    SelectCountType(usize),
+    ReviewCount { type_id: usize, index: usize },
     NavigateCounts { forward: bool },
-    DeleteCount { type_id: u16, index: usize },
+    DeleteCount { type_id: usize, index: usize },
     CommitPath,
     DeleteDraft(usize),
     DeletePath(usize),

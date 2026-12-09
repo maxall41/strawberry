@@ -10,8 +10,9 @@ const CIRCLE_COLORS: [RgbaColor; 5] = [
 
 /// Return the repeatable display color for a count type ID.
 #[must_use]
-pub fn get_count_type_color(type_id: u16) -> RgbaColor {
-    let index = usize::from(type_id.saturating_sub(1))
+pub fn get_count_type_color(type_id: usize) -> RgbaColor {
+    let index = type_id
+        .saturating_sub(1)
         .checked_rem(CIRCLE_COLORS.len())
         .unwrap_or_default();
     CIRCLE_COLORS

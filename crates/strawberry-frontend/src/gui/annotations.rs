@@ -6,6 +6,7 @@ use gpui::{
     ScrollStrategy, Stateful, Toggled, UniformListScrollHandle, Window, div, prelude::*, px,
     uniform_list,
 };
+use num_traits::ToPrimitive;
 use rfd::AsyncFileDialog;
 use strawberry_types::{
     AnnotationCommand, AnnotationDetails, AnnotationEdit, AnnotationLayerKey, AnnotationLayerKind,
@@ -53,7 +54,7 @@ struct RenameLayer {
 #[derive(Clone, Copy)]
 struct CountMarkerListContext {
     target: AnnotationLayerTarget,
-    type_id: u16,
+    type_id: usize,
     dot_color: Rgba,
     editable: bool,
 }
@@ -69,7 +70,7 @@ pub struct AnnotationPanel {
     trace_paths_scroll: ScrollHandle,
     counts_scroll: UniformListScrollHandle,
     layer_focus: tool_panel::ListFocus<AnnotationLayerKey>,
-    count_type_focus: tool_panel::ListFocus<u16>,
+    count_type_focus: tool_panel::ListFocus<usize>,
     rename: Option<RenameLayer>,
     rename_focus: FocusHandle,
     file_dialog_open: bool,
@@ -531,7 +532,7 @@ impl AnnotationPanel {
     fn confirm_delete_count_type(
         &self,
         target: AnnotationLayerTarget,
-        type_id: u16,
+        type_id: usize,
         name: String,
         has_records: bool,
         window: &Window,
@@ -957,8 +958,8 @@ impl AnnotationPanel {
         &self,
         layer: &AnnotationLayerSummary,
         types: &[CountTypeSummary],
-        active_type: Option<u16>,
-        counts: &HashMap<u16, Vec<CountData>>,
+        active_type: Option<usize>,
+        counts: &HashMap<usize, Vec<CountData>>,
         review_index: Option<usize>,
         cx: &Context<Self>,
     ) -> Div {
@@ -983,8 +984,8 @@ impl AnnotationPanel {
         &self,
         layer: &AnnotationLayerSummary,
         types: &[CountTypeSummary],
-        active_type: Option<u16>,
-        counts: &HashMap<u16, Vec<CountData>>,
+        active_type: Option<usize>,
+        counts: &HashMap<usize, Vec<CountData>>,
         cx: &Context<Self>,
     ) -> Div {
         let target = layer.target;
@@ -1042,7 +1043,7 @@ impl AnnotationPanel {
 
         div().flex().flex_col().flex_none().min_w_0().child(
             tool_panel::row()
-                .id(("count-type-row", u64::from(id)))
+                .id(("count-type-row", id))
                 .w_full()
                 .role(Role::RadioButton)
                 .aria_toggled(if selected {
@@ -1124,7 +1125,7 @@ impl AnnotationPanel {
             Icon::eye_closed().color(theme::TEXT_MUTED)
         };
         row.child(
-            Button::new(("show-count-type", u64::from(id)))
+            Button::new(("show-count-type", id))
                 .variant(ButtonVariant::Ghost)
                 .icon(eye_icon, visibility_label)
                 .tooltip_text(visibility_label)
@@ -1136,7 +1137,7 @@ impl AnnotationPanel {
                 })),
         )
         .child(
-            Button::new(("delete-count-type", u64::from(id)))
+            Button::new(("delete-count-type", id))
                 .variant(ButtonVariant::Delete)
                 .tooltip_text("Delete count type")
                 .aria_label("Delete count type")
@@ -1157,7 +1158,7 @@ impl AnnotationPanel {
     fn render_count_markers(
         &self,
         target: AnnotationLayerTarget,
-        active_type: Option<u16>,
+        active_type: Option<usize>,
         marker_count: usize,
         review_index: Option<usize>,
         cx: &Context<Self>,
@@ -1224,7 +1225,7 @@ impl AnnotationPanel {
     fn render_count_markers_list(
         &self,
         target: AnnotationLayerTarget,
-        active_type: Option<u16>,
+        active_type: Option<usize>,
         marker_count: usize,
         cx: &Context<Self>,
     ) -> Div {
@@ -1248,8 +1249,11 @@ impl AnnotationPanel {
             dot_color: get_count_type_color(type_id).into(),
             editable: matches!(target, AnnotationLayerTarget::Manual(_)),
         };
-        let visible_rows = u16::try_from(marker_count.min(MAX_VISIBLE_COUNT_ROWS)).unwrap_or(0);
-        let list_height = f32::from(visible_rows) * COUNT_ROW_HEIGHT;
+        let visible_rows = marker_count
+            .min(MAX_VISIBLE_COUNT_ROWS)
+            .to_f32()
+            .unwrap_or(0.0);
+        let list_height = visible_rows * COUNT_ROW_HEIGHT;
 
         box_el()
             .on_scroll_wheel(move |_, _, cx| {
