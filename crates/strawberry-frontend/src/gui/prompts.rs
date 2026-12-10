@@ -108,6 +108,18 @@ pub async fn confirm_discard_annotations(cx: &mut AsyncWindowContext) -> bool {
     .await
 }
 
+/// Ask the user to confirm restarting for an update when unsaved manual annotations exist.
+pub async fn confirm_restart_with_annotations(cx: &mut AsyncWindowContext) -> bool {
+    confirm(
+        cx,
+        PromptLevel::Warning,
+        "Restart Strawberry to finish updating?",
+        Some("Unsaved manual annotations in this workspace will be discarded."),
+        "Restart",
+    )
+    .await
+}
+
 /// Ask the user to confirm deleting a manual annotation layer with records or drafts.
 pub async fn confirm_delete_layer(cx: &mut AsyncWindowContext, name: &str) -> bool {
     confirm(

@@ -1,10 +1,29 @@
-use gpui::{IntoElement, Rgba, SharedString, div, prelude::*, px, svg};
+use std::f32::consts::TAU;
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, ElementId, IntoElement, Rgba, SharedString, Transformation, div,
+    prelude::*, px, radians, svg,
+};
 
 use super::theme;
 
 /// Build the embedded asset path for an icon file.
 pub fn asset_path(name: &str) -> String {
     format!("icons/{name}")
+}
+
+/// Render a continuously rotating spinner icon with a stable animation ID.
+pub fn render_spinner(id: impl Into<ElementId>, size: f32, color: Rgba) -> impl IntoElement {
+    svg()
+        .path(asset_path("spinner.svg"))
+        .size(px(size))
+        .text_color(color)
+        .with_animation(
+            id,
+            Animation::new(Duration::from_millis(800)).repeat(),
+            |el, delta| el.with_transformation(Transformation::rotate(radians(delta * TAU))),
+        )
 }
 
 pub struct Icon {
@@ -98,6 +117,16 @@ impl Icon {
     /// Create the code icon, which marks script controls.
     pub fn code() -> Self {
         Self::from_asset("code.svg").size(14.)
+    }
+
+    /// Create the restart icon, which marks ready-to-apply updates.
+    pub fn restart() -> Self {
+        Self::from_asset("arrow_clockwise.svg").size(14.)
+    }
+
+    /// Create the external link icon, which marks browser-opened releases.
+    pub fn external_link() -> Self {
+        Self::from_asset("arrow_square_out.svg").size(14.)
     }
 
     /// Create the expanded or collapsed disclosure icon.

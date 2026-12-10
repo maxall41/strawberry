@@ -1,0 +1,233 @@
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use reqwest::header::{ACCEPT, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH, USER_AGENT};
+use reqwest::{Client, StatusCode, Url};
+use semver::Version;
+use serde::Deserialize;
+
+/// GitHub Releases API endpoint for Strawberry's latest stable release.
+pub const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/maxall41/strawberry/releases/latest";
+
+/// Checksum manifest filename attached to every GitHub release by CI.
+pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
+
+/// Detached ML-DSA-87 signature filename for `SHA256SUMS.txt` attached to every release by CI.
+pub const CHECKSUMS_SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+
+const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
+const GITHUB_API_VERSION: &str = "2026-03-10";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// A single downloadable file attached to a GitHub release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub download_url: String,
+    pub size: u64,
+}
+
+/// Parsed metadata for the latest stable GitHub release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseMetadata {
+    pub version: Version,
+    pub tag_name: String,
+    pub html_url: String,
+    pub asset: Option<ReleaseAsset>,
+    pub checksums_asset: Option<ReleaseAsset>,
+    pub checksums_signature_asset: Option<ReleaseAsset>,
+}
+
+/// Result of querying the GitHub Releases API for the latest stable release.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LatestReleaseResponse {
+    NotModified,
+    NoStableRelease,
+    Release(Box<ReleaseMetadata>),
+}
+
+/// Parsed API response together with any updated `ETag` header for conditional polling.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchReleaseOutcome {
+    pub response: LatestReleaseResponse,
+    pub etag: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    html_url: String,
+    draft: bool,
+    prerelease: bool,
+    assets: Vec<GitHubAsset>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
+    size: u64,
+}
+
+impl GitHubAsset {
+    /// Validate the asset's download URL and convert it into a `ReleaseAsset`.
+    fn convert_to_release_asset(self) -> Result<ReleaseAsset> {
+        validate_https_url(&self.browser_download_url)?;
+        Ok(ReleaseAsset {
+            name: self.name,
+            download_url: self.browser_download_url,
+            size: self.size,
+        })
+    }
+}
+
+/// Build an HTTPS-only HTTP client configured with Strawberry's `User-Agent` and timeouts.
+pub fn build_http_client(current_version: &Version) -> Result<Client> {
+    let mut headers = HeaderMap::new();
+    let user_agent = HeaderValue::from_str(&format!("Strawberry/{current_version}"))
+        .context("Failed to format updater User-Agent header")?;
+    headers.insert(USER_AGENT, user_agent);
+    Client::builder()
+        .default_headers(headers)
+        .connect_timeout(CONNECT_TIMEOUT)
+        .read_timeout(READ_TIMEOUT)
+        .https_only(true)
+        .build()
+        .context("Failed to initialize updater HTTP client")
+}
+
+/// Query the GitHub Releases API for the latest stable release using optional `ETag` caching.
+pub async fn fetch_latest_release(
+    client: &Client,
+    etag: Option<&str>,
+) -> Result<FetchReleaseOutcome> {
+    let mut request = client
+        .get(LATEST_RELEASE_URL)
+        .header(ACCEPT, "application/vnd.github+json")
+        .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION)
+        .timeout(METADATA_TIMEOUT);
+    if let Some(etag) = etag {
+        request = request.header(IF_NONE_MATCH, etag);
+    }
+
+    let response = request
+        .send()
+        .await
+        .context("Failed to reach GitHub Releases")?;
+
+    let response_etag = response
+        .headers()
+        .get(ETAG)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
+
+    match response.status() {
+        StatusCode::NOT_MODIFIED => Ok(FetchReleaseOutcome {
+            response: LatestReleaseResponse::NotModified,
+            etag: response_etag.or_else(|| etag.map(str::to_owned)),
+        }),
+        StatusCode::NOT_FOUND => Ok(FetchReleaseOutcome {
+            response: LatestReleaseResponse::NoStableRelease,
+            etag: response_etag,
+        }),
+        status if status.is_success() => {
+            let release: GitHubRelease = response
+                .json()
+                .await
+                .context("Failed to parse GitHub release metadata")?;
+            let metadata = parse_release_metadata(release)?;
+            Ok(FetchReleaseOutcome {
+                response: metadata.map_or(LatestReleaseResponse::NoStableRelease, |release| {
+                    LatestReleaseResponse::Release(Box::new(release))
+                }),
+                etag: response_etag,
+            })
+        }
+        status => bail!("GitHub Releases returned HTTP {status}"),
+    }
+}
+
+/// Build the release asset filename expected for this OS and CPU architecture.
+#[must_use]
+pub fn build_expected_asset_filename(tag_name: &str) -> Option<String> {
+    let suffix = get_target_asset_suffix()?;
+    Some(format!("Strawberry-{tag_name}-{suffix}"))
+}
+
+/// Return the platform-specific asset suffix produced by `.github/workflows/release.yml`.
+#[must_use]
+pub const fn get_target_asset_suffix() -> Option<&'static str> {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some("macos-aarch64.dmg")
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some("macos-x86_64.dmg")
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        Some("linux-x86_64.AppImage")
+    } else if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some("windows-x86_64.exe")
+    } else {
+        None
+    }
+}
+
+/// Verify that a release or asset URL is a valid HTTPS URL.
+pub fn validate_https_url(url: &str) -> Result<()> {
+    let parsed = Url::parse(url).with_context(|| format!("Invalid update URL: {url}"))?;
+    if parsed.scheme() == "https" {
+        return Ok(());
+    }
+    bail!("Refusing insecure update URL: {parsed}")
+}
+
+/// Convert a raw GitHub release payload into validated metadata, ignoring drafts and prereleases.
+fn parse_release_metadata(release: GitHubRelease) -> Result<Option<ReleaseMetadata>> {
+    if release.draft || release.prerelease {
+        return Ok(None);
+    }
+
+    let raw_version = release
+        .tag_name
+        .strip_prefix('v')
+        .unwrap_or(&release.tag_name);
+    let version = Version::parse(raw_version).with_context(|| {
+        format!(
+            "Invalid semantic version in release tag {}",
+            release.tag_name
+        )
+    })?;
+    if !version.pre.is_empty() {
+        return Ok(None);
+    }
+
+    validate_https_url(&release.html_url)?;
+
+    let expected_name = build_expected_asset_filename(&release.tag_name);
+    let mut asset = None;
+    let mut checksums_asset = None;
+    let mut checksums_signature_asset = None;
+
+    for entry in release.assets {
+        let slot = if expected_name.as_deref() == Some(entry.name.as_str()) {
+            &mut asset
+        } else if entry.name == CHECKSUMS_ASSET_NAME {
+            &mut checksums_asset
+        } else if entry.name == CHECKSUMS_SIGNATURE_ASSET_NAME {
+            &mut checksums_signature_asset
+        } else {
+            continue;
+        };
+        *slot = Some(entry.convert_to_release_asset()?);
+    }
+
+    Ok(Some(ReleaseMetadata {
+        version,
+        tag_name: release.tag_name,
+        html_url: release.html_url,
+        asset,
+        checksums_asset,
+        checksums_signature_asset,
+    }))
+}

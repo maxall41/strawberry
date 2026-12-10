@@ -1,8 +1,8 @@
-use std::{cell::Cell, rc::Rc, time::Duration};
+use std::{cell::Cell, rc::Rc};
 
 use gpui::{
-    Animation, AnimationExt, App, Context, Global, MouseMoveEvent, Pixels, Point, Render,
-    Transformation, Window, canvas, div, point, prelude::*, px, radians, svg,
+    App, Context, Global, MouseMoveEvent, Pixels, Point, Render, Window, canvas, div, point,
+    prelude::*, px,
 };
 
 use super::{icon, theme};
@@ -47,21 +47,11 @@ impl BusyOverlay {
             .absolute()
             .left(px(f32::from(position.x) + 12.))
             .top(px(f32::from(position.y) + 16.))
-            .child(
-                svg()
-                    .path(icon::asset_path("spinner.svg"))
-                    .size(px(16.))
-                    .text_color(theme::ACCENT)
-                    .with_animation(
-                        "busy-cursor-spinner",
-                        Animation::new(Duration::from_millis(800)).repeat(),
-                        |el, delta| {
-                            el.with_transformation(Transformation::rotate(radians(
-                                delta * std::f32::consts::TAU,
-                            )))
-                        },
-                    ),
-            )
+            .child(icon::render_spinner(
+                "busy-cursor-spinner",
+                16.,
+                theme::ACCENT,
+            ))
     }
 }
 

@@ -22,6 +22,7 @@ pub mod value_control;
 pub use button::{Button, ButtonVariant};
 pub use toggle_button::ToggleButton;
 pub mod tooltip;
+pub mod update_status;
 
 pub mod sidebar;
 pub mod workspace;
