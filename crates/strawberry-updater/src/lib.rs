@@ -1,4 +1,5 @@
 mod checksum;
+mod download;
 mod github;
 mod install;
 
@@ -9,10 +10,10 @@ use anyhow::{Context, Result};
 use reqwest::Client;
 use tokio::sync::mpsc;
 
-use checksum::{download_and_verify_asset, fetch_expected_checksum};
+use download::{download_and_verify_asset, fetch_expected_checksum};
 use github::{
-    CHECKSUMS_ASSET_NAME, FetchReleaseOutcome, LatestReleaseResponse, ReleaseEndpoint,
-    ReleaseMetadata, build_http_client, fetch_latest_release, resolve_release_endpoint,
+    CHECKSUMS_ASSET_NAME, FetchReleaseOutcome, LatestReleaseResponse, ReleaseMetadata,
+    build_http_client, fetch_latest_release,
 };
 use install::{InstallerDir, ReplaceableInstall, install_verified_asset};
 
@@ -100,16 +101,12 @@ async fn run_update_steps(
     etag: Option<&str>,
     tx: &mpsc::UnboundedSender<WorkerUpdate>,
 ) -> Result<()> {
-    let ReleaseEndpoint {
-        api_url,
-        allow_http,
-    } = resolve_release_endpoint();
-    let client = build_http_client(current_version, allow_http)?;
+    let client = build_http_client(current_version)?;
 
     let FetchReleaseOutcome {
         response,
         etag: next_etag,
-    } = fetch_latest_release(&client, &api_url, etag, allow_http).await?;
+    } = fetch_latest_release(&client, etag).await?;
 
     let release = match response {
         LatestReleaseResponse::NotModified | LatestReleaseResponse::NoStableRelease => {
@@ -126,7 +123,7 @@ async fn run_update_steps(
 
     match install_location {
         InstallLocation::Replaceable(target) => {
-            stage_and_install_release(&client, target, release, next_etag, allow_http, tx).await
+            stage_and_install_release(&client, target, release, next_etag, tx).await
         }
         InstallLocation::External | InstallLocation::Development => {
             let _ = tx.send(WorkerUpdate::ExternalAvailable {
@@ -145,7 +142,6 @@ async fn stage_and_install_release(
     target: &ReplaceableInstall,
     release: ReleaseMetadata,
     etag: Option<String>,
-    allow_http: bool,
     tx: &mpsc::UnboundedSender<WorkerUpdate>,
 ) -> Result<()> {
     let asset = release.asset.with_context(|| {
@@ -161,8 +157,7 @@ async fn stage_and_install_release(
         )
     })?;
 
-    let expected_digest =
-        fetch_expected_checksum(client, &checksums_asset, &asset.name, allow_http).await?;
+    let expected_digest = fetch_expected_checksum(client, &checksums_asset, &asset.name).await?;
 
     let installer_dir = InstallerDir::create()?;
     let downloaded_path = installer_dir.path().join(&asset.name);
@@ -178,7 +173,6 @@ async fn stage_and_install_release(
         &asset,
         expected_digest,
         &downloaded_path,
-        allow_http,
         |progress| {
             let _ = tx.send(WorkerUpdate::Downloading {
                 version: version_for_progress.clone(),

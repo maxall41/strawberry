@@ -1,9 +1,7 @@
-use std::env;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use reqwest::header::{ACCEPT, ETAG, HeaderMap, HeaderValue, IF_NONE_MATCH, USER_AGENT};
-use reqwest::redirect::Policy;
 use reqwest::{Client, StatusCode, Url};
 use semver::Version;
 use serde::Deserialize;
@@ -15,14 +13,10 @@ pub const LATEST_RELEASE_URL: &str =
 /// Checksum manifest filename attached to every GitHub release by CI.
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 
-/// Optional environment variable overriding the release API URL for local testing.
-pub const UPDATE_URL_ENV: &str = "STRAWBERRY_UPDATE_URL";
-
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
-const GITHUB_API_VERSION: &str = "2022-11-28";
+const GITHUB_API_VERSION: &str = "2026-03-10";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
-const MAX_REDIRECTS: usize = 10;
 
 /// A single downloadable file attached to a GitHub release.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,54 +67,17 @@ struct GitHubAsset {
     size: u64,
 }
 
-/// Resolved GitHub API endpoint together with whether local HTTP testing is enabled.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ReleaseEndpoint {
-    pub api_url: String,
-    pub allow_http: bool,
-}
-
-/// Resolve the GitHub release API URL and whether plain HTTP is permitted for local testing.
-#[must_use]
-pub fn resolve_release_endpoint() -> ReleaseEndpoint {
-    if let Ok(override_url) = env::var(UPDATE_URL_ENV) {
-        let trimmed = override_url.trim();
-        if !trimmed.is_empty() {
-            return ReleaseEndpoint {
-                api_url: trimmed.to_owned(),
-                allow_http: true,
-            };
-        }
-    }
-    ReleaseEndpoint {
-        api_url: LATEST_RELEASE_URL.to_owned(),
-        allow_http: false,
-    }
-}
-
-/// Build an HTTP client configured with Strawberry's `User-Agent`, HTTPS enforcement, and timeouts.
-pub fn build_http_client(current_version: &Version, allow_http: bool) -> Result<Client> {
+/// Build an HTTPS-only HTTP client configured with Strawberry's `User-Agent` and timeouts.
+pub fn build_http_client(current_version: &Version) -> Result<Client> {
     let mut headers = HeaderMap::new();
     let user_agent = HeaderValue::from_str(&format!("Strawberry/{current_version}"))
         .context("Failed to format updater User-Agent header")?;
     headers.insert(USER_AGENT, user_agent);
-    let mut builder = Client::builder()
+    Client::builder()
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
-        .https_only(!allow_http);
-    if allow_http {
-        builder = builder.redirect(Policy::custom(|attempt| {
-            if attempt.previous().len() >= MAX_REDIRECTS {
-                return attempt.error("Too many redirects while contacting update server");
-            }
-            if let Err(error) = validate_parsed_url(attempt.url(), true) {
-                return attempt.error(error);
-            }
-            attempt.follow()
-        }));
-    }
-    builder
+        .https_only(true)
         .build()
         .context("Failed to initialize updater HTTP client")
 }
@@ -128,14 +85,10 @@ pub fn build_http_client(current_version: &Version, allow_http: bool) -> Result<
 /// Query the GitHub Releases API for the latest stable release using optional `ETag` caching.
 pub async fn fetch_latest_release(
     client: &Client,
-    api_url: &str,
     etag: Option<&str>,
-    allow_http: bool,
 ) -> Result<FetchReleaseOutcome> {
-    validate_url(api_url, allow_http)?;
-
     let mut request = client
-        .get(api_url)
+        .get(LATEST_RELEASE_URL)
         .header(ACCEPT, "application/vnd.github+json")
         .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION);
     if let Some(etag) = etag {
@@ -167,7 +120,7 @@ pub async fn fetch_latest_release(
                 .json()
                 .await
                 .context("Failed to parse GitHub release metadata")?;
-            let metadata = parse_release_metadata(release, allow_http)?;
+            let metadata = parse_release_metadata(release)?;
             Ok(FetchReleaseOutcome {
                 response: metadata.map_or(
                     LatestReleaseResponse::NoStableRelease,
@@ -203,31 +156,17 @@ pub const fn get_target_asset_suffix() -> Option<&'static str> {
     }
 }
 
-/// Verify that a parsed URL uses HTTPS unless local HTTP testing on loopback is enabled.
-fn validate_parsed_url(parsed: &Url, allow_http: bool) -> Result<()> {
+/// Verify that a release or asset URL is a valid HTTPS URL.
+pub fn validate_https_url(url: &str) -> Result<()> {
+    let parsed = Url::parse(url).with_context(|| format!("Invalid update URL: {url}"))?;
     if parsed.scheme() == "https" {
-        return Ok(());
-    }
-    if allow_http
-        && parsed.scheme() == "http"
-        && matches!(parsed.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"))
-    {
         return Ok(());
     }
     bail!("Refusing insecure update URL: {parsed}")
 }
 
-/// Verify that a release or asset URL uses HTTPS unless local HTTP testing is enabled.
-pub fn validate_url(url: &str, allow_http: bool) -> Result<()> {
-    let parsed = Url::parse(url).with_context(|| format!("Invalid update URL: {url}"))?;
-    validate_parsed_url(&parsed, allow_http)
-}
-
 /// Convert a raw GitHub release payload into validated metadata, ignoring drafts and prereleases.
-fn parse_release_metadata(
-    release: GitHubRelease,
-    allow_http: bool,
-) -> Result<Option<ReleaseMetadata>> {
+fn parse_release_metadata(release: GitHubRelease) -> Result<Option<ReleaseMetadata>> {
     if release.draft || release.prerelease {
         return Ok(None);
     }
@@ -246,7 +185,7 @@ fn parse_release_metadata(
         return Ok(None);
     }
 
-    validate_url(&release.html_url, allow_http)?;
+    validate_https_url(&release.html_url)?;
 
     let expected_name = build_expected_asset_filename(&release.tag_name);
     let mut asset = None;
@@ -254,14 +193,14 @@ fn parse_release_metadata(
 
     for entry in release.assets {
         if expected_name.as_deref() == Some(entry.name.as_str()) {
-            validate_url(&entry.browser_download_url, allow_http)?;
+            validate_https_url(&entry.browser_download_url)?;
             asset = Some(ReleaseAsset {
                 name: entry.name,
                 download_url: entry.browser_download_url,
                 size: entry.size,
             });
         } else if entry.name == CHECKSUMS_ASSET_NAME {
-            validate_url(&entry.browser_download_url, allow_http)?;
+            validate_https_url(&entry.browser_download_url)?;
             checksums_asset = Some(ReleaseAsset {
                 name: entry.name,
                 download_url: entry.browser_download_url,
