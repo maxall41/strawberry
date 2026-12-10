@@ -27,12 +27,13 @@ use gui::hyperstack_importer::{HyperstackImporter, ImporterClosed};
 use gui::icon::Icon;
 use gui::prompts::{
     ImportChoice, ask_export_scope, ask_image_arrangement, confirm_discard_annotations,
-    confirm_input_change,
+    confirm_input_change, confirm_restart_with_annotations,
 };
 use gui::shortcut_overlay::render_pending_shortcuts;
 use gui::sidebar::{SidebarReveal, ToolSidebar};
 use gui::theme;
 use gui::tool_panel;
+use gui::update_status::render_update_status;
 use gui::workspace::{
     CANVAS_TOOLBAR_WIDTH, SIDEBAR_GRIP_WIDTH, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SidebarTab,
     TOOLBAR_HEIGHT, WorkspaceLayout,
@@ -61,6 +62,7 @@ use tokio::{
     runtime::Runtime,
     sync::{broadcast, oneshot},
 };
+use updater::{AutoUpdateEvent, AutoUpdater, CheckForUpdates, RestartToUpdate, init_auto_updater};
 
 #[derive(RustEmbed)]
 #[folder = "../../assets/icons"]
@@ -70,6 +72,7 @@ struct Assets;
 mod gui;
 mod shortcuts;
 mod tools;
+mod updater;
 
 const MOVEMENT_SPEED: f32 = 800.0;
 
@@ -185,6 +188,7 @@ struct PrimaryViewer {
     annotation_panel: Entity<AnnotationPanel>,
     importer: Option<Entity<HyperstackImporter>>,
     hyperstack_bar: Entity<HyperstackBar>,
+    updater: Entity<AutoUpdater>,
     /// Shape of the displayed output, which sets the hyperstack bar's rows.
     shape: Shape,
     layout: WorkspaceLayout,
@@ -532,8 +536,31 @@ impl PrimaryViewer {
         cx.notify();
     }
 
+    /// Restart Strawberry to apply a staged update, confirming first if manual annotations exist.
+    fn handle_restart_to_update(
+        &mut self,
+        _: &RestartToUpdate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.updater.read(cx).is_ready_to_restart() {
+            return;
+        }
+        if self.annotations.load_confirmation.is_some() {
+            cx.spawn_in(window, async move |_, cx| {
+                if confirm_restart_with_annotations(cx).await {
+                    let _ = cx.update(|_, cx| cx.restart());
+                }
+            })
+            .detach();
+            return;
+        }
+        cx.restart();
+    }
+
     /// Build the toolbar for the main view.
-    fn render_toolbar(&self) -> impl IntoElement + use<> {
+    fn render_toolbar(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let update_status = render_update_status(self.updater.read(cx).status());
         div()
             .flex()
             .flex_none()
@@ -565,6 +592,10 @@ impl PrimaryViewer {
                     .flex()
                     .items_center()
                     .gap_1()
+                    .when_some(update_status, |el, status| {
+                        el.child(status)
+                            .child(div().mx_2().h(px(16.)).w(px(1.)).bg(theme::BORDER))
+                    })
                     .child(workspace_icon_button(
                         "zoom-out",
                         Icon::minus(),
@@ -1722,6 +1753,7 @@ impl Render for PrimaryViewer {
                 }
             }))
             .on_action(cx.listener(Self::handle_shortcut))
+            .on_action(cx.listener(Self::handle_restart_to_update))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 if this.layout.resizing_sidebar {
                     if event.dragging() {
@@ -1745,7 +1777,7 @@ impl Render for PrimaryViewer {
                     }
                 }),
             )
-            .child(self.render_toolbar())
+            .child(self.render_toolbar(cx))
             .child(
                 div()
                     .flex()
@@ -1858,6 +1890,7 @@ fn main() -> Result<()> {
         }
     });
 
+    let runtime_handle = runtime.handle().clone();
     // GPUI drives its own event loop. Running it inside a single Tokio poll exhausts
     // that poll's cooperative budget and stalls the UI's channel receivers.
     let _runtime_context = runtime.enter();
@@ -1865,6 +1898,7 @@ fn main() -> Result<()> {
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             cx.on_action(|_: &Quit, cx| cx.quit());
+            let updater = init_auto_updater(runtime_handle, cx);
 
             shortcuts::bind_shortcuts(cx);
             // Editing keys local to text widgets, which the shortcut table does not cover.
@@ -1879,7 +1913,11 @@ fn main() -> Result<()> {
             ]);
 
             cx.set_menus(vec![
-                Menu::new("Strawberry").items([MenuItem::action("Quit", Quit)]),
+                Menu::new("Strawberry").items([
+                    MenuItem::action("Check for Updates…", CheckForUpdates),
+                    MenuItem::separator(),
+                    MenuItem::action("Quit", Quit),
+                ]),
                 Menu::new("File").items([
                     MenuItem::action("Load Images…", AppShortcut::new(ViewShortcut::OpenFile)),
                     MenuItem::action("Save Image…", AppShortcut::new(ViewShortcut::SaveImage)),
@@ -1969,6 +2007,7 @@ fn main() -> Result<()> {
                     annotation_panel: annotation_panel.clone(),
                     importer: None,
                     hyperstack_bar: hyperstack_bar.clone(),
+                    updater: updater.clone(),
                     shape: Shape::default(),
                     layout: WorkspaceLayout::default(),
                 };
@@ -2022,6 +2061,23 @@ fn main() -> Result<()> {
                                 })
                             {
                                 eprintln!("Failed to select image: {e}");
+                            }
+                        },
+                    )
+                    .detach();
+                    cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+                    cx.subscribe(
+                        &updater,
+                        |viewer: &mut PrimaryViewer, _, event: &AutoUpdateEvent, cx| match event {
+                            AutoUpdateEvent::UpToDate(version) => {
+                                viewer.add_toast(
+                                    format!("Strawberry v{version} is up to date"),
+                                    FeedbackLevel::Success,
+                                    cx,
+                                );
+                            }
+                            AutoUpdateEvent::Failed(message) => {
+                                viewer.add_toast(message.clone(), FeedbackLevel::Error, cx);
                             }
                         },
                     )
