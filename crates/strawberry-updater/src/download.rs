@@ -1,4 +1,5 @@
 use std::path::Path;
+use std::str;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -11,32 +12,44 @@ use tokio::io::AsyncWriteExt;
 
 use super::checksum::{Sha256Digest, parse_sha256_sums};
 use super::github::{ReleaseAsset, validate_https_url};
+use super::signature::verify_checksums_signature;
 
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_REPORT_STEP: f32 = 0.02;
 
-/// Download `SHA256SUMS.txt` and return the expected digest for `asset_name`.
+/// Download `SHA256SUMS.txt` and its ML-DSA-87 signature, verify it, and return the expected digest.
 pub async fn fetch_expected_checksum(
     client: &Client,
     checksums_asset: &ReleaseAsset,
+    signature_asset: &ReleaseAsset,
     asset_name: &str,
 ) -> Result<Sha256Digest> {
-    validate_https_url(&checksums_asset.download_url)?;
+    let checksums_bytes = fetch_asset_bytes(client, checksums_asset).await?;
+    let signature_bytes = fetch_asset_bytes(client, signature_asset).await?;
+    verify_checksums_signature(&checksums_bytes, &signature_bytes)?;
+
+    let text = str::from_utf8(&checksums_bytes).context("SHA256SUMS.txt is not valid UTF-8")?;
+    parse_sha256_sums(text, asset_name)
+}
+
+/// Download a small release metadata asset completely into memory over HTTPS.
+async fn fetch_asset_bytes(client: &Client, asset: &ReleaseAsset) -> Result<Vec<u8>> {
+    validate_https_url(&asset.download_url)?;
     let response = client
-        .get(&checksums_asset.download_url)
+        .get(&asset.download_url)
         .send()
         .await
-        .context("Failed to download SHA256SUMS.txt")?;
+        .with_context(|| format!("Failed to download {}", asset.name))?;
     let status = response.status();
     if !status.is_success() {
-        bail!("Downloading SHA256SUMS.txt failed with HTTP {status}");
+        bail!("Downloading {} failed with HTTP {status}", asset.name);
     }
 
-    let text = response
-        .text()
+    let bytes = response
+        .bytes()
         .await
-        .context("Failed while reading SHA256SUMS.txt")?;
-    parse_sha256_sums(&text, asset_name)
+        .with_context(|| format!("Failed while reading {}", asset.name))?;
+    Ok(bytes.to_vec())
 }
 
 /// Download a release asset to `dest_path`, verify its SHA-256 digest, and remove it on error.

@@ -13,6 +13,9 @@ pub const LATEST_RELEASE_URL: &str =
 /// Checksum manifest filename attached to every GitHub release by CI.
 pub const CHECKSUMS_ASSET_NAME: &str = "SHA256SUMS.txt";
 
+/// Detached ML-DSA-87 signature filename for `SHA256SUMS.txt` attached to every release by CI.
+pub const CHECKSUMS_SIGNATURE_ASSET_NAME: &str = "SHA256SUMS.txt.sig";
+
 const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2026-03-10";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
@@ -34,6 +37,7 @@ pub struct ReleaseMetadata {
     pub html_url: String,
     pub asset: Option<ReleaseAsset>,
     pub checksums_asset: Option<ReleaseAsset>,
+    pub checksums_signature_asset: Option<ReleaseAsset>,
 }
 
 /// Result of querying the GitHub Releases API for the latest stable release.
@@ -41,7 +45,7 @@ pub struct ReleaseMetadata {
 pub enum LatestReleaseResponse {
     NotModified,
     NoStableRelease,
-    Release(ReleaseMetadata),
+    Release(Box<ReleaseMetadata>),
 }
 
 /// Parsed API response together with any updated `ETag` header for conditional polling.
@@ -122,10 +126,9 @@ pub async fn fetch_latest_release(
                 .context("Failed to parse GitHub release metadata")?;
             let metadata = parse_release_metadata(release)?;
             Ok(FetchReleaseOutcome {
-                response: metadata.map_or(
-                    LatestReleaseResponse::NoStableRelease,
-                    LatestReleaseResponse::Release,
-                ),
+                response: metadata.map_or(LatestReleaseResponse::NoStableRelease, |release| {
+                    LatestReleaseResponse::Release(Box::new(release))
+                }),
                 etag: response_etag,
             })
         }
@@ -190,6 +193,7 @@ fn parse_release_metadata(release: GitHubRelease) -> Result<Option<ReleaseMetada
     let expected_name = build_expected_asset_filename(&release.tag_name);
     let mut asset = None;
     let mut checksums_asset = None;
+    let mut checksums_signature_asset = None;
 
     for entry in release.assets {
         if expected_name.as_deref() == Some(entry.name.as_str()) {
@@ -206,6 +210,13 @@ fn parse_release_metadata(release: GitHubRelease) -> Result<Option<ReleaseMetada
                 download_url: entry.browser_download_url,
                 size: entry.size,
             });
+        } else if entry.name == CHECKSUMS_SIGNATURE_ASSET_NAME {
+            validate_https_url(&entry.browser_download_url)?;
+            checksums_signature_asset = Some(ReleaseAsset {
+                name: entry.name,
+                download_url: entry.browser_download_url,
+                size: entry.size,
+            });
         }
     }
 
@@ -215,5 +226,6 @@ fn parse_release_metadata(release: GitHubRelease) -> Result<Option<ReleaseMetada
         html_url: release.html_url,
         asset,
         checksums_asset,
+        checksums_signature_asset,
     }))
 }

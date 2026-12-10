@@ -5,6 +5,8 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0"
+aws-lc-rs = "1.19"
+base64 = "0.23"
 futures = "0.3"
 num-traits = "0.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "system-proxy"] }

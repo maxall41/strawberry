@@ -2,6 +2,7 @@ mod checksum;
 mod download;
 mod github;
 mod install;
+mod signature;
 
 use std::env;
 use std::path::PathBuf;
@@ -12,8 +13,8 @@ use tokio::sync::mpsc;
 
 use download::{download_and_verify_asset, fetch_expected_checksum};
 use github::{
-    CHECKSUMS_ASSET_NAME, FetchReleaseOutcome, LatestReleaseResponse, ReleaseMetadata,
-    build_http_client, fetch_latest_release,
+    CHECKSUMS_ASSET_NAME, CHECKSUMS_SIGNATURE_ASSET_NAME, FetchReleaseOutcome,
+    LatestReleaseResponse, ReleaseMetadata, build_http_client, fetch_latest_release,
 };
 use install::{InstallerDir, ReplaceableInstall, install_verified_asset};
 
@@ -123,7 +124,7 @@ async fn run_update_steps(
 
     match install_location {
         InstallLocation::Replaceable(target) => {
-            stage_and_install_release(&client, target, release, next_etag, tx).await
+            stage_and_install_release(&client, target, *release, next_etag, tx).await
         }
         InstallLocation::External | InstallLocation::Development => {
             let _ = tx.send(WorkerUpdate::ExternalAvailable {
@@ -156,8 +157,20 @@ async fn stage_and_install_release(
             release.tag_name
         )
     })?;
+    let checksums_signature_asset = release.checksums_signature_asset.with_context(|| {
+        format!(
+            "Release {} is missing {CHECKSUMS_SIGNATURE_ASSET_NAME}",
+            release.tag_name
+        )
+    })?;
 
-    let expected_digest = fetch_expected_checksum(client, &checksums_asset, &asset.name).await?;
+    let expected_digest = fetch_expected_checksum(
+        client,
+        &checksums_asset,
+        &checksums_signature_asset,
+        &asset.name,
+    )
+    .await?;
 
     let installer_dir = InstallerDir::create()?;
     let downloaded_path = installer_dir.path().join(&asset.name);
