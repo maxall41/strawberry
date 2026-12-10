@@ -93,13 +93,12 @@ fn detect_platform_install_location(app_path: Option<&Path>) -> InstallLocation 
     ))
 }
 
-/// Classify a release installation on Linux, enabling in-place updates for writable AppImages.
+/// Classify a release installation on Linux, enabling in-place updates for writable `AppImage`s.
 #[cfg(target_os = "linux")]
 fn detect_platform_install_location(_app_path: Option<&Path>) -> InstallLocation {
-    let Some(appimage_var) = env::var_os("APPIMAGE") else {
+    let Some(appimage_path) = get_running_appimage_path() else {
         return InstallLocation::External;
     };
-    let appimage_path = PathBuf::from(appimage_var);
     let Some(parent) = appimage_path.parent() else {
         return InstallLocation::External;
     };
@@ -107,6 +106,17 @@ fn detect_platform_install_location(_app_path: Option<&Path>) -> InstallLocation
         return InstallLocation::External;
     }
     InstallLocation::Replaceable(ReplaceableInstall::LinuxAppImage(appimage_path))
+}
+
+/// Return the `AppImage` path this process runs from, ignoring an inherited `APPIMAGE` variable.
+#[cfg(target_os = "linux")]
+fn get_running_appimage_path() -> Option<PathBuf> {
+    let appimage = env::var_os("APPIMAGE")?;
+    // Child processes inherit APPIMAGE and APPDIR, so only trust them when this executable
+    // actually lives inside the AppImage's mount.
+    let appdir = Path::new(&env::var_os("APPDIR")?).canonicalize().ok()?;
+    let exe = env::current_exe().ok()?;
+    exe.starts_with(&appdir).then(|| PathBuf::from(appimage))
 }
 
 /// Return whether `exe_path` resides in a Cargo `target[/<triple>]/release` directory.
@@ -328,11 +338,22 @@ mod macos {
             .await
             .context("Failed to move existing Strawberry.app aside")?;
         if let Err(error) = fs::rename(&staged_app, target_app).await {
-            let _ = fs::rename(&backup_app, target_app).await;
+            if let Err(restore_error) = fs::rename(&backup_app, target_app).await {
+                // Dropping the backup TempDir would delete the only remaining copy of the app.
+                let kept_backup = backup_dir.keep().join("Strawberry.app");
+                return Err(error).context(format!(
+                    "Failed to move updated Strawberry.app into place and to restore the \
+                     previous version ({restore_error}); it was kept at {}",
+                    kept_backup.display()
+                ));
+            }
             return Err(error).context("Failed to move updated Strawberry.app into place");
         }
 
-        unmounter.unmount().await?;
+        // The new bundle is already in place, so a stuck mount must not report the install as failed.
+        if let Err(error) = unmounter.unmount().await {
+            eprintln!("Auto-update installed but left the disk image mounted: {error:#}");
+        }
         Ok(target_app.to_path_buf())
     }
 

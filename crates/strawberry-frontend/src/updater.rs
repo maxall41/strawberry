@@ -1,4 +1,4 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Context, Entity, EventEmitter, Task};
 use strawberry_updater::{
@@ -15,6 +15,8 @@ use super::gui::actions::actions;
 const INITIAL_CHECK_DELAY: Duration = Duration::from_secs(5);
 /// Interval between background update checks.
 const POLL_INTERVAL: Duration = Duration::from_hours(1);
+/// Longest delay between background checks after repeated failed downloads or installs.
+const MAX_FAILURE_BACKOFF: Duration = Duration::from_hours(24);
 
 actions!([CheckForUpdates, RestartToUpdate, OpenReleasePage]);
 
@@ -29,9 +31,7 @@ pub enum CheckOrigin {
 #[derive(Clone, Debug, PartialEq)]
 pub enum AutoUpdateStatus {
     Idle,
-    Checking {
-        origin: CheckOrigin,
-    },
+    Checking,
     Downloading {
         version: Version,
         progress: Option<f32>,
@@ -55,6 +55,22 @@ pub enum AutoUpdateEvent {
     Failed(String),
 }
 
+/// Exponential backoff for background checks after updates that failed during download or install.
+struct FailureBackoff {
+    failures: u32,
+    last_failure: Instant,
+}
+
+impl FailureBackoff {
+    /// Return whether the backoff delay since the last failure has not yet elapsed.
+    fn is_active(&self) -> bool {
+        let delay = POLL_INTERVAL
+            .saturating_mul(2_u32.saturating_pow(self.failures))
+            .min(MAX_FAILURE_BACKOFF);
+        self.last_failure.elapsed() < delay
+    }
+}
+
 /// Abort a spawned Tokio worker task if the owning GPUI task is dropped or replaced.
 struct AbortOnDrop(JoinHandle<()>);
 
@@ -74,6 +90,7 @@ pub struct AutoUpdater {
     status: AutoUpdateStatus,
     active_origin: Option<CheckOrigin>,
     last_etag: Option<String>,
+    failure_backoff: Option<FailureBackoff>,
     active_task: Option<Task<()>>,
     poll_task: Option<Task<()>>,
 }
@@ -104,34 +121,22 @@ impl AutoUpdater {
 
     /// Start an update check immediately, promoting an in-flight background check when manual.
     pub fn check_now(&mut self, origin: CheckOrigin, cx: &mut Context<Self>) {
-        if matches!(
-            self.status,
-            AutoUpdateStatus::Checking { .. }
-                | AutoUpdateStatus::Downloading { .. }
-                | AutoUpdateStatus::Installing { .. }
-        ) {
-            if origin == CheckOrigin::Manual && self.active_origin == Some(CheckOrigin::Background)
-            {
+        if let Some(active_origin) = self.active_origin {
+            if origin == CheckOrigin::Manual && active_origin == CheckOrigin::Background {
                 self.active_origin = Some(CheckOrigin::Manual);
-                if matches!(
-                    self.status,
-                    AutoUpdateStatus::Checking {
-                        origin: CheckOrigin::Background
-                    }
-                ) {
-                    self.status = AutoUpdateStatus::Checking {
-                        origin: CheckOrigin::Manual,
-                    };
-                    cx.notify();
-                }
+                self.show_manual_check_progress(cx);
             }
+            return;
+        }
+        if origin == CheckOrigin::Background && self.is_backing_off() {
             return;
         }
 
         let previous_status = self.status.clone();
-        self.status = AutoUpdateStatus::Checking { origin };
         self.active_origin = Some(origin);
-        cx.notify();
+        if origin == CheckOrigin::Manual {
+            self.show_manual_check_progress(cx);
+        }
 
         let current_version = self.current_version.clone();
         let baseline_version = self
@@ -170,6 +175,33 @@ impl AutoUpdater {
         }));
     }
 
+    /// Show the checking indicator for a manual check unless an update status is already shown.
+    fn show_manual_check_progress(&mut self, cx: &mut Context<Self>) {
+        if self.status == AutoUpdateStatus::Idle {
+            self.status = AutoUpdateStatus::Checking;
+            cx.notify();
+        }
+    }
+
+    /// Return whether background checks are paused after recent failed downloads or installs.
+    fn is_backing_off(&self) -> bool {
+        self.failure_backoff
+            .as_ref()
+            .is_some_and(FailureBackoff::is_active)
+    }
+
+    /// Double the background check delay after a download or install failure, up to a maximum.
+    fn record_install_failure(&mut self) {
+        let failures = self
+            .failure_backoff
+            .as_ref()
+            .map_or(1, |backoff| backoff.failures.saturating_add(1));
+        self.failure_backoff = Some(FailureBackoff {
+            failures,
+            last_failure: Instant::now(),
+        });
+    }
+
     /// Apply one progress or completion message from the Tokio update worker.
     fn apply_worker_update(
         &mut self,
@@ -182,6 +214,7 @@ impl AutoUpdater {
         match update {
             WorkerUpdate::UpToDate { etag } => {
                 self.last_etag = etag;
+                self.failure_backoff = None;
                 self.restore_idle_status(previous_status);
                 if effective_origin == CheckOrigin::Manual
                     && matches!(self.status, AutoUpdateStatus::Idle)
@@ -196,6 +229,7 @@ impl AutoUpdater {
                 etag,
             } => {
                 self.last_etag = etag;
+                self.failure_backoff = None;
                 self.status = AutoUpdateStatus::Available {
                     version,
                     release_url,
@@ -216,6 +250,7 @@ impl AutoUpdater {
                 etag,
             } => {
                 self.last_etag = etag;
+                self.failure_backoff = None;
                 self.staged_version = Some(version.clone());
                 self.status = AutoUpdateStatus::Updated { version };
                 cx.set_restart_path(restart_path);
@@ -223,6 +258,13 @@ impl AutoUpdater {
             }
             WorkerUpdate::Failed(message) => {
                 eprintln!("Auto-update failed: {message}");
+                // Only failures after the download started are costly to repeat every poll.
+                if matches!(
+                    self.status,
+                    AutoUpdateStatus::Downloading { .. } | AutoUpdateStatus::Installing { .. }
+                ) {
+                    self.record_install_failure();
+                }
                 self.restore_idle_status(previous_status);
                 if effective_origin == CheckOrigin::Manual {
                     cx.emit(AutoUpdateEvent::Failed(message));
@@ -277,6 +319,7 @@ pub fn init_auto_updater(runtime: Handle, cx: &mut App) -> Entity<AutoUpdater> {
             status: AutoUpdateStatus::Idle,
             active_origin: None,
             last_etag: None,
+            failure_backoff: None,
             active_task: None,
             poll_task: None,
         };

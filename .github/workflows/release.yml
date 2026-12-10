@@ -36,6 +36,7 @@ jobs:
         shell: bash
         run: |
           workspace_version="$(awk '
+            { sub(/\r$/, "") }
             /^\[workspace\.package\]$/ { in_section = 1; next }
             /^\[/ { in_section = 0 }
             in_section && /^version = "/ {

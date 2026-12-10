@@ -20,6 +20,7 @@ const GITHUB_API_VERSION_HEADER: &str = "X-GitHub-Api-Version";
 const GITHUB_API_VERSION: &str = "2026-03-10";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+pub const METADATA_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// A single downloadable file attached to a GitHub release.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,6 +72,18 @@ struct GitHubAsset {
     size: u64,
 }
 
+impl GitHubAsset {
+    /// Validate the asset's download URL and convert it into a `ReleaseAsset`.
+    fn convert_to_release_asset(self) -> Result<ReleaseAsset> {
+        validate_https_url(&self.browser_download_url)?;
+        Ok(ReleaseAsset {
+            name: self.name,
+            download_url: self.browser_download_url,
+            size: self.size,
+        })
+    }
+}
+
 /// Build an HTTPS-only HTTP client configured with Strawberry's `User-Agent` and timeouts.
 pub fn build_http_client(current_version: &Version) -> Result<Client> {
     let mut headers = HeaderMap::new();
@@ -94,7 +107,8 @@ pub async fn fetch_latest_release(
     let mut request = client
         .get(LATEST_RELEASE_URL)
         .header(ACCEPT, "application/vnd.github+json")
-        .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION);
+        .header(GITHUB_API_VERSION_HEADER, GITHUB_API_VERSION)
+        .timeout(METADATA_TIMEOUT);
     if let Some(etag) = etag {
         request = request.header(IF_NONE_MATCH, etag);
     }
@@ -196,28 +210,16 @@ fn parse_release_metadata(release: GitHubRelease) -> Result<Option<ReleaseMetada
     let mut checksums_signature_asset = None;
 
     for entry in release.assets {
-        if expected_name.as_deref() == Some(entry.name.as_str()) {
-            validate_https_url(&entry.browser_download_url)?;
-            asset = Some(ReleaseAsset {
-                name: entry.name,
-                download_url: entry.browser_download_url,
-                size: entry.size,
-            });
+        let slot = if expected_name.as_deref() == Some(entry.name.as_str()) {
+            &mut asset
         } else if entry.name == CHECKSUMS_ASSET_NAME {
-            validate_https_url(&entry.browser_download_url)?;
-            checksums_asset = Some(ReleaseAsset {
-                name: entry.name,
-                download_url: entry.browser_download_url,
-                size: entry.size,
-            });
+            &mut checksums_asset
         } else if entry.name == CHECKSUMS_SIGNATURE_ASSET_NAME {
-            validate_https_url(&entry.browser_download_url)?;
-            checksums_signature_asset = Some(ReleaseAsset {
-                name: entry.name,
-                download_url: entry.browser_download_url,
-                size: entry.size,
-            });
-        }
+            &mut checksums_signature_asset
+        } else {
+            continue;
+        };
+        *slot = Some(entry.convert_to_release_asset()?);
     }
 
     Ok(Some(ReleaseMetadata {

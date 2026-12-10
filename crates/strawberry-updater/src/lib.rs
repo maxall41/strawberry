@@ -90,7 +90,7 @@ pub async fn run_update_worker(
     )
     .await
     {
-        let _ = tx.send(WorkerUpdate::Failed(error.to_string()));
+        let _ = tx.send(WorkerUpdate::Failed(format!("{error:#}")));
     }
 }
 

@@ -11,11 +11,15 @@ use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
 
 use super::checksum::{Sha256Digest, parse_sha256_sums};
-use super::github::{ReleaseAsset, validate_https_url};
+use super::github::{METADATA_TIMEOUT, ReleaseAsset, validate_https_url};
 use super::signature::verify_checksums_signature;
 
 const PROGRESS_REPORT_INTERVAL: Duration = Duration::from_millis(100);
 const PROGRESS_REPORT_STEP: f32 = 0.02;
+/// Fixed allowance added to every asset download's wall-clock limit.
+const DOWNLOAD_BASE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Slowest sustained throughput tolerated before an asset download is abandoned.
+const MIN_DOWNLOAD_BYTES_PER_SEC: u64 = 64 * 1024;
 
 /// Download `SHA256SUMS.txt` and its ML-DSA-87 signature, verify it, and return the expected digest.
 pub async fn fetch_expected_checksum(
@@ -37,6 +41,7 @@ async fn fetch_asset_bytes(client: &Client, asset: &ReleaseAsset) -> Result<Vec<
     validate_https_url(&asset.download_url)?;
     let response = client
         .get(&asset.download_url)
+        .timeout(METADATA_TIMEOUT)
         .send()
         .await
         .with_context(|| format!("Failed to download {}", asset.name))?;
@@ -95,6 +100,7 @@ where
 {
     let response = client
         .get(&asset.download_url)
+        .timeout(compute_download_timeout(asset.size))
         .send()
         .await
         .with_context(|| format!("Failed to download {}", asset.name))?;
@@ -159,4 +165,11 @@ fn compute_fraction(downloaded: u64, total_bytes: Option<u64>) -> Option<f32> {
     let downloaded_f = downloaded.to_f32()?;
     let total_f = total.to_f32()?;
     Some((downloaded_f / total_f).clamp(0.0, 1.0))
+}
+
+/// Return the wall-clock limit for downloading an asset of `size` bytes at the slowest tolerated rate.
+const fn compute_download_timeout(size: u64) -> Duration {
+    DOWNLOAD_BASE_TIMEOUT.saturating_add(Duration::from_secs(
+        size.saturating_div(MIN_DOWNLOAD_BYTES_PER_SEC),
+    ))
 }

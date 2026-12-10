@@ -1,6 +1,6 @@
 use gpui::{AnyElement, IntoElement, ParentElement, Styled, div, px};
 
-use super::super::updater::{AutoUpdateStatus, CheckOrigin, OpenReleasePage, RestartToUpdate};
+use super::super::updater::{AutoUpdateStatus, OpenReleasePage, RestartToUpdate};
 use super::button::{Button, ButtonVariant};
 use super::icon::{Icon, render_spinner};
 use super::theme;
@@ -8,13 +8,8 @@ use super::theme;
 /// Render the compact toolbar status or action button for the current updater state.
 pub fn render_update_status(status: &AutoUpdateStatus) -> Option<AnyElement> {
     match status {
-        AutoUpdateStatus::Idle
-        | AutoUpdateStatus::Checking {
-            origin: CheckOrigin::Background,
-        } => None,
-        AutoUpdateStatus::Checking {
-            origin: CheckOrigin::Manual,
-        } => Some(render_progress_chip("Checking…")),
+        AutoUpdateStatus::Idle => None,
+        AutoUpdateStatus::Checking => Some(render_progress_chip("Checking…")),
         AutoUpdateStatus::Downloading { progress, .. } => {
             let label = progress.map_or_else(
                 || "Updating…".to_owned(),
