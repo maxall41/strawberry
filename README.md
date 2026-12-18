@@ -1,6 +1,6 @@
 # 🍓 Strawberry
 
-A modern scientific image editor.
+A modern scientific image editor that you won't hate.
 
 ## License
 
